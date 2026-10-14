@@ -49,8 +49,8 @@ def test_creates_nnunet_layout(dirs: NnunetDirs, tmp_path: Path) -> None:
     ds = dirs.raw / "Dataset012_Toy"
     assert r["dataset_dir"] == str(ds)
     assert sorted(p.name for p in (ds / "imagesTr").iterdir())[:2] == [
-        "sub0_seg_0000.nii.gz",
-        "sub0_seg_0001.nii.gz",
+        "sub0_0000.nii.gz",
+        "sub0_0001.nii.gz",
     ]
     assert len(list((ds / "labelsTr").iterdir())) == 3
     meta: dict[str, Any] = json.loads((ds / "dataset.json").read_text())
@@ -183,3 +183,24 @@ def test_plan_requires_raw_dataset(dirs: NnunetDirs) -> None:
     (dirs.preprocessed / "Dataset004_Hippocampus").mkdir()
     with pytest.raises(FileNotFoundError, match="create_dataset"):
         plan_and_preprocess("4", nnunet_dir=dirs.root)
+
+
+def test_case_ids_never_end_in_seg(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Label-like suffixes are stripped; nnU-Net would drop '<case>_seg' cases."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    r = create_dataset(11, "Ids", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    assert r["created"]
+    names = sorted(p.name for p in (dirs.raw / "Dataset011_Ids" / "labelsTr").iterdir())
+    assert names == ["sub0.nii.gz", "sub1.nii.gz"]
+    with pytest.raises(ValueError, match="_seg"):
+        create_dataset(
+            11,
+            "Ids",
+            images,
+            labels,
+            ["MRI"],
+            LABELS,
+            case_ids=["a_seg", "b"],
+            overwrite=True,
+            nnunet_dir=dirs.root,
+        )
