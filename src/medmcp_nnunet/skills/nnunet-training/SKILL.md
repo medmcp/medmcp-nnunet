@@ -22,8 +22,8 @@ Tell the user, briefly, before the first tool call:
   at inference: 5x the training time, the most robust model, and an honest
   validation Dice. A single fold (fold 0) is a reasonable first model. `fold="all"`
   trains on every case but gives no validation score.
-- **GPU memory.** The default planner targets ~8 GB of VRAM; the ResEnc presets
-  need about 9-11 GB (M), 24 GB (L), 40 GB (XL). Other GPU work (the local LLM,
+- **GPU memory.** The default planner and ResEnc M target 8 GB of VRAM; ResEnc L
+  24 GB, ResEnc XL 40 GB. Other GPU work (the local LLM,
   other stacks) competes for it. One training at a time.
 - **Session limit -- say this plainly.** Training runs in the background inside
   this chat session's stack container. **It stops when the chat session ends, the
