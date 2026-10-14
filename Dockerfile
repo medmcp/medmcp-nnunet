@@ -1,28 +1,73 @@
 # syntax=docker/dockerfile:1
 #
-# medmcp-nnunet — stack packaged as a fixed-environment MCP stdio server.
-# Derives from the shared `medmcp-base` image (built in the medmcp core repo:
-# `just docker-base`). CPU stacks just use it; GPU stacks request the GPU in their
-# stacks.d manifest (`--device nvidia.com/gpu=all`, CDI). Add any system packages
-# or baked model weights your tools need before `uv sync`.
+# medmcp-nnunet — nnU-Net v2 training and inference as a fixed-environment MCP stdio
+# server. GPU (torch, cu128). Launched by the core via
+# `docker run -i --device nvidia.com/gpu=all`.
+#
+# The image bakes NO model weights: nnU-Net has no model zoo the runtime could reach
+# anyway (stacks run with --network none). "Existing models" are trained nnU-Net
+# result folders in the workspace, or exported model zips installed with install_model.
 ARG BASE_IMAGE=medmcp-base:dev
 FROM ${BASE_IMAGE} AS runtime
 
 # Stack metadata for one-click install/discovery (read via `docker inspect`, never
-# by executing the image). Keep name/skills_path in sync with the package; set
-# "gpu": true for GPU stacks (the core then launches with --device nvidia.com/gpu=all).
-LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": false, "tool_timeout_sec": 1800, "skills_path": "/app/src/medmcp_nnunet/skills"}'
+# by executing the image). gpu: the core adds --device nvidia.com/gpu=… at launch.
+# tool_timeout_sec bounds the synchronous tools (predict on many cases,
+# plan_and_preprocess on a large dataset). Training never runs inside a tool call:
+# start_training returns at once and the job runs in the background (see README).
+LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills"}'
+
+# libgomp1 is needed by the torch / scikit-image OpenMP paths.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Trust extra CA certs at build time behind a TLS-intercepting (MITM) proxy so
+# uv/pip fetch through it. Drop the proxy root CA as a *.crt into ./certs/
+# (gitignored; empty = no-op). UV_NATIVE_TLS makes uv use the system trust store.
+# Runtime is offline, so no production impact.
+COPY certs/ /usr/local/share/ca-certificates/medmcp-extra/
+RUN update-ca-certificates
+ENV UV_NATIVE_TLS=1
 
 WORKDIR /app
 
 # Frozen install from the committed lock (build-time network; runtime offline).
+# Dependencies only, before the source is copied, so this multi-gigabyte layer's
+# cache key is pyproject.toml + uv.lock and a code change does not reinstall torch.
 COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project \
+ && find /app/.venv -name '__pycache__' -type d -prune -exec rm -rf {} + \
+ && find /app/.venv -name '*.a' -delete
+
+# Import the nnU-Net modules the runners use, so a dependency that breaks on one
+# architecture fails the build rather than the first tool call. Importing
+# matplotlib (nnU-Net's progress plot) also builds its font cache now instead of on
+# the first offline run.
+RUN /app/.venv/bin/python -c \
+    "import nnunetv2.run.run_training, nnunetv2.inference.predict_from_raw_data, \
+nnunetv2.experiment_planning.plan_and_preprocess_entrypoints, \
+nnunetv2.model_sharing.model_export, matplotlib.pyplot, SimpleITK"
+
+# The source, and the project itself, last: everything above depends only on the lock.
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev \
+ && find /app/.venv -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 ENV PATH=/app/.venv/bin:$PATH \
-    UV_NO_SYNC=1
+    UV_NO_SYNC=1 \
+    MPLBACKEND=Agg
 
-# stdio MCP server. tini reaps the process and forwards signals; stdio passes through.
-ENTRYPOINT ["tini", "--", "medmcp-nnunet"]
+# tini reaps processes and forwards signals; stdio passes through.
+#
+# The MCP server is the default COMMAND rather than part of the ENTRYPOINT so the
+# same image can run the standalone training job too:
+#   docker run ... <image>                                 -> stdio MCP server (what the core runs)
+#   docker run ... <image> medmcp-nnunet-job train --dataset 4 --configuration 2d --fold 0
+# Everything in a container ends when its main process exits; the core runs the
+# server with `docker run --rm -i`, so a training started from the MCP server lives
+# exactly as long as that container (one per chat session).
+ENTRYPOINT ["tini", "--"]
+CMD ["medmcp-nnunet"]

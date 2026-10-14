@@ -4,8 +4,8 @@ build-backend = "uv_build"
 
 [project]
 name = "medmcp-nnunet"
-version = "0.0.0"
-description = "Template for medmcp ecosystem packages (stacks, foundations, tools)."
+version = "0.1.0"
+description = "nnU-Net v2 training and inference for the medmcp ecosystem."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -25,30 +25,43 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Scientific/Engineering :: Medical Science Apps.",
 ]
-keywords = ["medical", "image processing", "ai-agent", "mcp"]
+keywords = ["medical", "image processing", "segmentation", "nnU-Net", "ai-agent", "mcp"]
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.0",
-    # "medmcp-dicom>=0.1",  # uncomment once medmcp-dicom is available
+    # Capped below 2.0: mcp 2.x moved FastMCP out of `mcp.server.fastmcp`, which every
+    # medmcp stack imports. Lift the cap across the ecosystem at once, not here alone.
+    "mcp>=1.9,<2",
+    # nnU-Net v2 (Apache-2.0). Training, planning, preprocessing and inference all run
+    # in child processes (tools/_run_*.py), never in the MCP server process: nnU-Net
+    # prints to stdout, which is the JSON-RPC channel. Capped at the minor version
+    # because the runners call nnunetv2 internals (run_training's helpers, the
+    # predictor, the trainer's save_every) that upstream does not treat as API.
+    "nnunetv2>=2.8.1,<2.9",
+    # Imported by the server itself (create_dataset reads image headers and label
+    # values to validate a dataset before nnU-Net ever sees it). Both arrive with
+    # nnunetv2 anyway; declared because this package imports them directly.
+    "numpy>=1.24",
+    "SimpleITK>=2.2.1",
+    # torch is pulled transitively by nnunetv2; declared directly so the CUDA 12.8
+    # index pin below ([tool.uv.sources]) applies -- uv sources only bind direct deps.
+    # Pinned to the same 2.7.1 as medmcp-neuro-core and medmcp-totalsegmentator so the
+    # fleet runs one validated torch + CUDA combination (nnunetv2 2.8.1 accepts
+    # torch>=2.1.2,!=2.9.*).
+    "torch==2.7.1",
 ]
 
 [project.scripts]
 medmcp-nnunet = "medmcp_nnunet.server:main"
+# Standalone background-job entrypoint (training). Needs nothing from the MCP server,
+# so the same image can also run it directly, e.g. as a core-managed job container.
+medmcp-nnunet-job = "medmcp_nnunet.job:main"
 
 [project.entry-points."medmcp.stacks"]
 medmcp-nnunet = "medmcp_nnunet.server:server_config"
 
-# How a downstream "core" package declares this package as an optional extra:
-# [project.optional-dependencies]
-# neuro = ["medmcp-neuro>=0.1"]
-
 [project.urls]
 Homepage = "https://github.com/medmcp/medmcp-nnunet"
 Issues = "https://github.com/medmcp/medmcp-nnunet/issues"
-
-# Pin git-sourced medmcp packages during development:
-# [tool.uv.sources]
-# medmcp-dicom = { git = "https://github.com/medmcp/medmcp-dicom", branch = "main" }
 
 [dependency-groups]
 test = [
@@ -67,6 +80,28 @@ dev = [
 
 [tool.uv]
 default-groups = ["dev"]
+
+# The cu128 torch wheels declare triton as `sys_platform == 'linux'` with no
+# architecture constraint (PyPI's torch correctly adds platform_machine ==
+# 'x86_64'). triton publishes x86_64 wheels only and has no sdist, so on
+# linux/aarch64 -- e.g. a DGX Spark -- resolution fails outright with
+# "Distribution `triton` ... doesn't have a source distribution or wheel for the
+# current platform". Restore the missing architecture marker so triton is
+# required on x86_64 only; torch itself has a manylinux_2_28_aarch64 cu128 wheel
+# and does not need triton there.
+override-dependencies = [
+    "triton; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+# Pin the PyTorch ecosystem to the CUDA 12.8 build so the GPU image runs on any
+# host driver >= R570 (covers Turing through Blackwell via CUDA backward-compat).
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
 
 [tool.ruff]
 line-length = 100
@@ -88,6 +123,13 @@ select = [
 
 ignore = ["D100", "D104"]
 
+[tool.ruff.lint.per-file-ignores]
+# nnU-Net's configuration variables are mixed-case by design (nnUNet_raw, ...).
+"src/medmcp_nnunet/tools/_paths.py" = ["SIM112"]
+"src/medmcp_nnunet/tools/_run_train.py" = ["SIM112"]
+# `sitk` is SimpleITK's own documented import alias.
+"src/medmcp_nnunet/tools/_run_dataset.py" = ["N813"]
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
@@ -96,8 +138,14 @@ quote-style = "double"
 
 [tool.pyright]
 include = ["src", "tests"]
+# The _run_*.py modules are subprocess entry points around nnU-Net and torch, which
+# ship no stubs and cause spurious reportUnknown* errors throughout -- exclude them
+# rather than annotate every line. Everything the MCP server itself runs is checked.
+exclude = ["src/medmcp_nnunet/tools/_run_*.py"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
+# SimpleITK and nnU-Net ship no stub packages and none exist on typeshed.
+reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
