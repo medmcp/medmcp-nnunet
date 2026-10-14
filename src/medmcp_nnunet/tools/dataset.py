@@ -30,6 +30,8 @@ PLANS_FOR_PLANNER: dict[str, str] = {
 _SUPPORTED_ENDINGS = (".nii.gz", ".nii", ".nrrd", ".mha", ".gipl")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]*$")
 _CASE_RE = re.compile(r"[^A-Za-z0-9_\-]+")
+# Trailing label-file suffixes stripped from derived case ids (see _case_ids).
+_LABEL_SUFFIX = re.compile(r"(?:[_\-](?:seg|dseg|segmentation|label|labels|mask|gt))+$", re.I)
 
 
 class CreateDatasetResult(TypedDict):
@@ -62,17 +64,32 @@ class PlanResult(TypedDict):
     _render: str
 
 
+def _clean_id(text: str) -> str:
+    return _CASE_RE.sub("_", text).strip("_")
+
+
 def _case_ids(images: list[list[str]], labels: list[str], given: list[str] | None) -> list[str]:
+    """Case identifiers for nnU-Net's file names.
+
+    nnU-Net's preprocessed dataset tells images from segmentations by the
+    ``_seg`` suffix (``<case>.b2nd`` vs ``<case>_seg.b2nd``), so a case id ending in
+    ``_seg`` silently disappears from training ("n_samples=0"). Label-like suffixes
+    are therefore stripped from derived ids, and refused in explicit ones.
+    """
     if given is not None:
         if len(given) != len(labels):
             raise ValueError(f"case_ids has {len(given)} entries but there are {len(labels)} cases")
-        ids = [_CASE_RE.sub("_", c).strip("_") for c in given]
+        ids = [_clean_id(c) for c in given]
+        bad = [i for i in ids if i.lower().endswith("_seg")]
+        if bad:
+            raise ValueError(f"case ids must not end in '_seg' (nnU-Net reserves it): {bad[:5]}")
     else:
-        ids = [_CASE_RE.sub("_", image_stem(Path(lab))).strip("_") for lab in labels]
+        ids = [_LABEL_SUFFIX.sub("", _clean_id(image_stem(Path(lab)))) for lab in labels]
         if len(set(ids)) != len(ids) or not all(ids):
-            ids = [_CASE_RE.sub("_", image_stem(Path(c[0]))).strip("_") for c in images]
+            ids = [_clean_id(image_stem(Path(c[0]))) for c in images]
             if ids and all(i.endswith("_0000") for i in ids):
                 ids = [i[:-5] for i in ids]
+            ids = [_LABEL_SUFFIX.sub("", i) for i in ids]
     if len(set(ids)) != len(ids) or not all(ids):
         raise ValueError(
             "Could not derive unique case ids from the file names; pass case_ids explicitly."
