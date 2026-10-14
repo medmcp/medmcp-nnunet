@@ -1,11 +1,11 @@
 ---
-name: medmcp-template
+name: medmcp-nnunet
 description: >
   Placeholder skill — replace with your domain workflow guidance after scaffolding.
   Rename this directory and the `name` field above to the task this skill covers
   (e.g. `explore-data`, `segment-brain`, `register-volumes`).
 license: Apache-2.0
-compatibility: Requires the medmcp-template MCP server (console script medmcp-template).
+compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnunet).
 ---
 
 ## Workflow

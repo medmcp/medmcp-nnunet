@@ -75,7 +75,7 @@ concurrency:
 
 env:
   # CHANGE ME: your stack's short name, i.e. ghcr.io/medmcp/<STACK>
-  STACK: template
+  STACK: nnunet
 
 jobs:
   image:
@@ -116,7 +116,7 @@ jobs:
         with:
           context: .
           load: true
-          push: false
+          push: ${{ github.event_name != 'pull_request' }}
           build-args: |
             BASE_IMAGE=ghcr.io/medmcp/base:main
           tags: |
@@ -135,7 +135,7 @@ jobs:
           docker run --rm --entrypoint python \
             ghcr.io/medmcp/${{ env.STACK }}:main-${{ matrix.arch }} -c "
           import asyncio
-          from medmcp_template.server import mcp
+          from medmcp_nnunet.server import mcp
           names = [t.name for t in asyncio.run(mcp.list_tools())]
           print('registered tools:', names)
           assert 'add_numbers' in names, names
