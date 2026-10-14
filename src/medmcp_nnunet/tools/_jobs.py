@@ -34,9 +34,11 @@ LOG_FILE = "job.log"
 STOP_FILE = "stop_requested"
 
 # The job refreshes its heartbeat this often; a heartbeat older than STALE_AFTER_SEC
-# means the process is gone (its container was stopped or it was killed hard).
+# means the process is gone (its container was stopped or it was killed hard). Seen
+# from another container this is the only signal, so a job whose container just died
+# still reads as running for up to STALE_AFTER_SEC.
 HEARTBEAT_SEC = 10.0
-STALE_AFTER_SEC = 60.0
+STALE_AFTER_SEC = 45.0
 
 ACTIVE = frozenset({"starting", "running", "validating"})
 Status = Literal[

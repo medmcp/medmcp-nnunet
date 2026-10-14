@@ -268,7 +268,8 @@ def test_stop_unknown_job(dirs: NnunetDirs) -> None:
         (1, 64, 12),  # small batches: every worker fits
         (7, 64, 0),  # 3d batches near docker's default: single-threaded
         (7, 2048, 12),  # with a real --shm-size
-        (4, 64, 2),
+        (4, 64, 12),
+        (6, 64, 0),
     ],
 )
 def test_choose_num_workers(batch_mib: int, shm_mib: int, expected: int) -> None:
