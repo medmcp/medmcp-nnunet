@@ -459,6 +459,9 @@ def _job_summary(dirs: NnunetDirs, state: JsonDict, *, detailed: bool) -> JsonDi
         "checkpoints": _jobs.checkpoints(out),
         "output_folder": str(out),
     }
+    hb = state.get("heartbeat_at")
+    if status in _jobs.ACTIVE and isinstance(hb, (int, float)):
+        summary["heartbeat_age_sec"] = round(now - float(hb), 1)
     if detailed:
         summary.update(
             {
@@ -531,6 +534,8 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
         "validation cases) and offer predict or export_model.\n"
         "If failed: show error and the relevant part of log_tail.\n"
         "If interrupted: say the session that ran it ended; offer resume_training.\n"
+        "If heartbeat_age_sec is over 20, the job may have just died with its session; it "
+        f"is reported interrupted once the heartbeat is {_jobs.STALE_AFTER_SEC:.0f}s old.\n"
         "NEXT ACTION: answer the user; do not poll repeatedly unless asked to wait."
     )
     return summary

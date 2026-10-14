@@ -200,7 +200,19 @@ def train(args: argparse.Namespace) -> int:
     except BaseException as exc:
         traceback.print_exc()
         sys.stdout.flush()
-        job.finish("failed", 1, error=f"{type(exc).__name__}: {exc}")
+        error = f"{type(exc).__name__}: {exc}"
+        shm = job.state.get("shm_bytes")
+        if (
+            (job.state.get("num_workers") or 0) > 0
+            and isinstance(shm, int)
+            and shm < 2**30
+            and "worker" in error.lower()
+        ):
+            error += (
+                f" -- the augmentation workers may have run out of /dev/shm ({shm >> 20} MiB);"
+                " resume with num_workers=0, or give the container a larger --shm-size."
+            )
+        job.finish("failed", 1, error=error)
         return 1
     job.finish("done", 0, **result)
     print(f"[medmcp-nnunet] {time.strftime('%Y-%m-%d %H:%M:%S')} job {job_id} done", flush=True)
