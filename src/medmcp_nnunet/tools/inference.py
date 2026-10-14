@@ -1,0 +1,175 @@
+"""Segment images with a trained nnU-Net model."""
+
+from pathlib import Path
+from typing import Any, Literal, TypedDict
+
+from medmcp_nnunet.tools._paths import image_stem, resolve_dirs
+from medmcp_nnunet.tools._proc import run_runner
+from medmcp_nnunet.tools.models import describe_model, resolve_model_dir
+
+Device = Literal["auto", "cuda", "mps", "cpu"]
+Checkpoint = Literal["checkpoint_final.pth", "checkpoint_best.pth", "checkpoint_latest.pth"]
+
+
+class PredictResult(TypedDict):
+    """Result of predict."""
+
+    outputs: list[str]
+    inputs: list[list[str]]
+    model_dir: str
+    dataset: str
+    configuration: str
+    folds: list[str]
+    checkpoint: str
+    channel_names: list[str]
+    labels: dict[str, Any]
+    device: str
+    predict_sec: float
+    _render: str
+
+
+def predict(
+    images: list[list[str] | str],
+    model_dir: Path | None = None,
+    dataset: str | None = None,
+    configuration: str = "3d_fullres",
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetPlans",
+    folds: list[str] | None = None,
+    checkpoint: Checkpoint = "checkpoint_final.pth",
+    output_dir: Path | None = None,
+    device: Device = "auto",
+    use_mirroring: bool = True,
+    tile_step_size: float = 0.5,
+    save_probabilities: bool = False,
+    nnunet_dir: Path | None = None,
+) -> PredictResult:
+    """Segment one or more cases with a trained nnU-Net model.
+
+    Each case is the list of its input channel files in the order the model was
+    trained with (its ``channel_names``; list_models shows them). No renaming to
+    nnU-Net's ``_0000`` convention is needed. The segmentation is written as
+    ``<output_dir>/<first-channel stem>_<Dataset>_seg<ending>`` with the model's file
+    format, in the input's geometry. With several folds the softmax outputs are
+    averaged (ensemble).
+
+    Args:
+        images: One entry per case: the list of its channel files, e.g.
+            ``[["/ws/s1_T1.nii.gz", "/ws/s1_FLAIR.nii.gz"]]``. A plain path is
+            accepted for single-channel models.
+        model_dir: Trained-model folder (``.../DatasetXXX_Name/<trainer>__<plans>__<cfg>``).
+        dataset: Alternatively a dataset id/name, combined with configuration,
+            trainer and plans to find the model in ``<nnunet_dir>/results``.
+        configuration: Model configuration (default ``"3d_fullres"``).
+        trainer: Trainer class name (default ``"nnUNetTrainer"``).
+        plans: Plans identifier (default ``"nnUNetPlans"``).
+        folds: Folds to ensemble (default: every fold that has ``checkpoint``).
+        checkpoint: Which checkpoint to load (default the final one;
+            ``checkpoint_best.pth`` / ``checkpoint_latest.pth`` work for unfinished
+            trainings).
+        output_dir: Where to write the segmentations. Default: next to the first
+            case's first image.
+        device: ``"auto"`` (cuda > mps > cpu), or force ``"cuda"`` / ``"mps"`` / ``"cpu"``.
+        use_mirroring: Test-time mirroring (nnU-Net default; ~2-8x slower, slightly
+            better). Turn off for speed.
+        tile_step_size: Sliding-window overlap step (0.5 default; larger is faster).
+        save_probabilities: Also write softmax probabilities (``.npz``).
+        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+
+    Returns:
+        ``PredictResult`` with the output paths, the model used and timings.
+
+    Raises:
+        FileNotFoundError: an input or the model is missing.
+        ValueError: wrong number of channels for the model.
+    """
+    try:
+        dirs = resolve_dirs(nnunet_dir)
+    except RuntimeError:
+        if model_dir is None:
+            raise
+        dirs = None  # an explicit model folder needs no nnU-Net root
+    mdir = resolve_model_dir(dirs, model_dir, dataset, configuration, trainer, plans)
+    info = describe_model(mdir)
+    if info["configuration"] == "3d_cascade_fullres":
+        raise ValueError(
+            "Cascade models (3d_cascade_fullres) need the 3d_lowres predictions as an extra "
+            "input, which this tool does not chain yet; predict with 3d_fullres or 3d_lowres."
+        )
+    channels: list[str] = list(info["channel_names"])
+    cases: list[list[str]] = []
+    for i, case in enumerate(images):
+        chans = [case] if isinstance(case, str) else list(case)
+        if len(chans) != len(channels):
+            raise ValueError(
+                f"case {i} has {len(chans)} file(s) but the model expects {len(channels)} "
+                f"channel(s): {channels}"
+            )
+        resolved = [str(Path(c).resolve()) for c in chans]
+        for p in resolved:
+            if not Path(p).is_file():
+                raise FileNotFoundError(f"Input not found: {p}")
+        cases.append(resolved)
+    if not cases:
+        raise ValueError("no images given")
+
+    ckpt_folds = [f["fold"] for f in info["folds"] if checkpoint in f["checkpoints"]]
+    use_folds = [str(f) for f in folds] if folds else ckpt_folds
+    if not use_folds:
+        raise FileNotFoundError(
+            f"No fold in {mdir} has {checkpoint}; trained folds: {info['folds']}"
+        )
+    missing = [f for f in use_folds if f not in ckpt_folds]
+    if missing:
+        raise FileNotFoundError(f"Fold(s) {missing} have no {checkpoint} in {mdir}")
+
+    out_dir = Path(output_dir) if output_dir is not None else Path(cases[0][0]).parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    outputs = [str(out_dir / f"{image_stem(Path(c[0]))}_{info['dataset']}_seg") for c in cases]
+    if len(set(outputs)) != len(outputs):
+        raise ValueError("Two cases share a first-channel file name; give them distinct names.")
+
+    result = run_runner(
+        "medmcp_nnunet.tools._run_predict",
+        {
+            "model_dir": str(mdir),
+            "folds": use_folds,
+            "checkpoint": checkpoint,
+            "cases": cases,
+            "outputs": outputs,
+            "device": device,
+            "use_mirroring": use_mirroring,
+            "tile_step_size": tile_step_size,
+            "save_probabilities": save_probabilities,
+        },
+        env=dirs.env() if dirs is not None else None,
+    )
+    written: list[str] = list(result.get("outputs", []))
+    if len(written) != len(cases):
+        raise RuntimeError(f"nnU-Net wrote {len(written)} of {len(cases)} segmentations")
+    resolved_device = str(result.get("device", device))
+    cpu_note = (
+        "\nInference ran on CPU, which is much slower than on a GPU; say so."
+        if resolved_device == "cpu"
+        else ""
+    )
+    return {
+        "outputs": written,
+        "inputs": cases,
+        "model_dir": str(mdir),
+        "dataset": str(info["dataset"]),
+        "configuration": str(info["configuration"]),
+        "folds": use_folds,
+        "checkpoint": checkpoint,
+        "channel_names": channels,
+        "labels": dict(info["labels"]),
+        "device": resolved_device,
+        "predict_sec": float(result.get("predict_sec", 0.0)),
+        "_render": (
+            "DISPLAY RULES:\nReport each output path, the model (dataset, configuration, "
+            "folds, checkpoint), the device and predict_sec. Show the label legend "
+            f"(labels: name -> value).{cpu_note}\n"
+            "NEXT ACTION: offer to open the segmentation over the input in the viewer. The "
+            "tool already verified the files exist; do not recheck."
+        ),
+    }
