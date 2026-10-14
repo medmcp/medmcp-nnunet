@@ -1,0 +1,222 @@
+r"""``medmcp-nnunet-job``: the standalone background-job entrypoint.
+
+Training runs here, never in the MCP server. The job needs nothing from the
+server: it takes its parameters on the command line, writes its state, log and
+nnU-Net's results to files under the workspace, and can therefore be launched by
+anything that runs the stack image with the workspace mounted --
+
+- today: ``start_training`` spawns it as a detached process inside the stack
+  container (so it ends when that container ends, i.e. with the chat session);
+- later: a core-managed job container running the same image, e.g.
+  ``docker run -d ... ghcr.io/medmcp/nnunet medmcp-nnunet-job train --dataset 4 ...``.
+
+Usage::
+
+    medmcp-nnunet-job train --dataset 4 --configuration 3d_fullres --fold 0 \
+        [--trainer nnUNetTrainer] [--plans nnUNetPlans] [--continue] \
+        [--device auto] [--checkpoint-every 5] [--num-workers N] \
+        [--pretrained-weights PATH] [--nnunet-dir DIR]
+
+The job's files are in ``<nnunet_dir>/jobs/<job_id>/`` (see
+:mod:`medmcp_nnunet.tools._jobs`). Exit code 0 = done, 1 = failed, 143 = stopped.
+"""
+
+import argparse
+import contextlib
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from medmcp_nnunet.tools import _jobs
+from medmcp_nnunet.tools._paths import find_dataset_name, resolve_dirs
+
+JsonDict = dict[str, Any]
+
+EXIT_STOPPED = 143
+
+
+class _Job:
+    """Owns one job's state file, heartbeat and stop handling."""
+
+    def __init__(self, jdir: Path, state: JsonDict) -> None:
+        self.jdir = jdir
+        self.state = state
+        self.lock = threading.Lock()
+        self.finished = threading.Event()
+
+    def update(self, changes: JsonDict) -> None:
+        with self.lock:
+            self.state.update(changes)
+            self.state["heartbeat_at"] = time.time()
+            _jobs.write_state(self.jdir, self.state)
+
+    def finish(self, status: str, exit_code: int, **extra: Any) -> None:
+        self.finished.set()
+        self.update({"status": status, "exit_code": exit_code, "finished_at": time.time(), **extra})
+
+    def heartbeat_loop(self) -> None:
+        """Refresh the heartbeat; turn a stop request into SIGTERM to our group."""
+        while not self.finished.wait(_jobs.HEARTBEAT_SEC):
+            if (self.jdir / _jobs.STOP_FILE).exists():
+                print("[medmcp-nnunet] stop requested; terminating", flush=True)
+                self.stop()
+                return
+            with contextlib.suppress(OSError):
+                self.update({})
+
+    def stop(self) -> None:
+        """Record 'stopped' and terminate this process and its worker processes."""
+        if not self.finished.is_set():
+            with contextlib.suppress(OSError):
+                self.finish("stopped", EXIT_STOPPED)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Our DA workers share our process group (we made ourselves its leader).
+        with contextlib.suppress(OSError):
+            os.killpg(os.getpgid(0), signal.SIGKILL)
+        os._exit(EXIT_STOPPED)
+
+
+def _redirect_output(log_path: Path) -> None:
+    """Send this process's stdout/stderr (fd 1 and 2) to the job log, appending."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="medmcp-nnunet-job", description="medmcp-nnunet background jobs"
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+    t = sub.add_parser("train", help="train (or continue training) one nnU-Net fold")
+    t.add_argument("--dataset", required=True, help="dataset id or DatasetXXX_Name")
+    t.add_argument("--configuration", required=True, help="e.g. 2d, 3d_fullres")
+    t.add_argument("--fold", required=True, help="0-4 or 'all'")
+    t.add_argument("--trainer", default="nnUNetTrainer")
+    t.add_argument("--plans", default="nnUNetPlans")
+    t.add_argument("--continue", dest="continue_training", action="store_true")
+    t.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    t.add_argument("--checkpoint-every", type=int, default=5)
+    t.add_argument("--num-workers", type=int, default=None)
+    t.add_argument("--pretrained-weights", default=None)
+    t.add_argument("--npz", action="store_true", help="also save validation softmax")
+    t.add_argument("--nnunet-dir", default=None, help="root holding raw/preprocessed/results")
+    return p
+
+
+def train(args: argparse.Namespace) -> int:
+    """Run the ``train`` subcommand. Returns the process exit code."""
+    dirs = resolve_dirs(Path(args.nnunet_dir) if args.nnunet_dir else None)
+    dirs.ensure()
+    dataset_name = find_dataset_name(dirs, args.dataset)
+    fold = str(args.fold)
+    job_id = _jobs.job_id_for(dataset_name, args.configuration, fold, args.trainer, args.plans)
+    jdir = _jobs.job_dir(dirs, job_id)
+
+    previous = _jobs.read_state(jdir)
+    if (
+        previous is not None
+        and previous.get("pid") != os.getpid()
+        and _jobs.effective_status(previous) in _jobs.ACTIVE
+    ):
+        print(f"job {job_id} is already running (pid {previous.get('pid')})", file=sys.stderr)
+        return 2
+
+    log_path = jdir / _jobs.LOG_FILE
+    print(f"[medmcp-nnunet] job {job_id}: logging to {log_path}", flush=True)
+    _redirect_output(log_path)
+    with contextlib.suppress(OSError):
+        os.setpgid(0, 0)  # lead our own group so stop can take the DA workers with us
+    _jobs.clear_stop(jdir)
+
+    attempts = list(previous.get("attempts", [])) if previous else []
+    request: JsonDict = {
+        "dataset_name": dataset_name,
+        "configuration": args.configuration,
+        "fold": fold,
+        "trainer": args.trainer,
+        "plans": args.plans,
+        "device": args.device,
+        "continue_training": bool(args.continue_training),
+        "checkpoint_every": args.checkpoint_every,
+        "num_workers": args.num_workers,
+        "pretrained_weights": args.pretrained_weights,
+        "npz": bool(args.npz),
+    }
+    now = time.time()
+    attempts.append({"started_at": now, "continue_training": request["continue_training"]})
+    state: JsonDict = {
+        "job_id": job_id,
+        "kind": "train",
+        "status": "starting",
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "started_at": now,
+        "finished_at": None,
+        "exit_code": None,
+        "error": None,
+        "nnunet_dir": str(dirs.root),
+        "log": str(log_path),
+        "request": request,
+        "attempts": attempts,
+    }
+    job = _Job(jdir, state)
+    job.update({})
+    print(
+        f"[medmcp-nnunet] {time.strftime('%Y-%m-%d %H:%M:%S')} job {job_id} starting "
+        f"(pid {os.getpid()}, host {socket.gethostname()}, continue={args.continue_training})",
+        flush=True,
+    )
+
+    def _on_sigterm(signum: int, frame: object) -> None:
+        job.stop()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    threading.Thread(target=job.heartbeat_loop, name="heartbeat", daemon=True).start()
+
+    # nnU-Net reads its folders from the environment, and its own __main__ pins the
+    # BLAS pools to one thread (the DA workers provide the parallelism).
+    os.environ.update(dirs.env())
+    os.environ.setdefault("nnUNet_compile", "f")
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ.setdefault(var, "1")
+
+    try:
+        from medmcp_nnunet.tools import _run_train
+
+        result = _run_train.run(request, job.update)
+    except BaseException as exc:
+        traceback.print_exc()
+        sys.stdout.flush()
+        job.finish("failed", 1, error=f"{type(exc).__name__}: {exc}")
+        return 1
+    job.finish("done", 0, **result)
+    print(f"[medmcp-nnunet] {time.strftime('%Y-%m-%d %H:%M:%S')} job {job_id} done", flush=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console-script entry point."""
+    args = _parser().parse_args(argv)
+    code = train(args) if args.command == "train" else 2
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Skip interpreter teardown: nnU-Net's augmenter threads and CUDA context can
+    # hang an exit after the work (and the state file) is already complete.
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    main()

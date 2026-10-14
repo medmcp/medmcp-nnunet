@@ -1,0 +1,169 @@
+"""Run nnU-Net work in a child process, never in the MCP server process.
+
+The MCP server speaks JSON-RPC over stdout, and nnU-Net prints to stdout freely
+(banners, progress bars, per-epoch logs; its multiprocessing workers too). Every
+tool that touches nnU-Net, torch, or an imaging library therefore runs a
+``python -m medmcp_nnunet.tools._run_*`` child: the request goes in as a JSON file,
+the result comes back as a JSON file, and the child's stdout/stderr go to a log
+file or a pipe -- never to the server's stdout. This also keeps start-up fast (the
+server never imports torch) and confines a crash or OOM to one call.
+
+The child side lives in :func:`runner_main`, shared by every runner module.
+"""
+
+import contextlib
+import json
+import os
+import sys
+import tempfile
+import traceback
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, cast
+
+JsonDict = dict[str, Any]
+
+# How much of a failed child's output to quote back in the error.
+_TAIL_CHARS = 4000
+
+
+def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for an nnU-Net child process.
+
+    ``nnUNet_compile`` defaults to off: nnU-Net enables ``torch.compile`` by default
+    on CUDA, which needs triton (no aarch64 wheel; the lock excludes it there) and a
+    C compiler (not in the image). Set it explicitly to opt back in.
+    """
+    env = dict(os.environ)
+    env.setdefault("nnUNet_compile", "f")
+    env.setdefault("MPLBACKEND", "Agg")
+    env["PYTHONUNBUFFERED"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def tail(text: str, limit: int = _TAIL_CHARS) -> str:
+    """Return the last ``limit`` characters of ``text``."""
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def read_tail(path: Path, limit: int = _TAIL_CHARS) -> str:
+    """Return the last ``limit`` characters of a (log) file, or '' if unreadable."""
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def run_runner(
+    module: str,
+    request: JsonDict,
+    *,
+    env: Mapping[str, str] | None = None,
+    log_path: Path | None = None,
+    timeout: float | None = None,
+) -> JsonDict:
+    """Run ``python -m <module> <request.json> <result.json>`` and return its result.
+
+    Args:
+        module: Runner module, e.g. ``medmcp_nnunet.tools._run_predict``.
+        request: JSON-serialisable request handed to the runner.
+        env: Extra environment variables (merged over :func:`child_env`).
+        log_path: When given, the child's stdout+stderr are written there (for long,
+            chatty runs); otherwise they are captured and relayed to our stderr.
+        timeout: Seconds before the child is killed.
+
+    Returns:
+        The runner's result dict (its ``ok`` key removed).
+
+    Raises:
+        RuntimeError: the child failed; the message carries its error and output tail.
+    """
+    import subprocess
+
+    with tempfile.TemporaryDirectory(prefix="medmcp-nnunet-") as tmp:
+        req_path = Path(tmp) / "request.json"
+        res_path = Path(tmp) / "result.json"
+        req_path.write_text(json.dumps(request))
+        cmd = [sys.executable, "-m", module, str(req_path), str(res_path)]
+        output = ""
+        try:
+            if log_path is not None:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("ab") as log:
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        env=child_env(env),
+                        timeout=timeout,
+                        check=False,
+                    )
+                output = read_tail(log_path)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=child_env(env),
+                    timeout=timeout,
+                    check=False,
+                )
+                output = (proc.stdout or "") + (proc.stderr or "")
+                if output:
+                    sys.stderr.write(output)
+                    sys.stderr.flush()
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{module} timed out after {timeout:.0f}s") from exc
+
+        result: JsonDict = {}
+        if res_path.exists():
+            with contextlib.suppress(json.JSONDecodeError):
+                result = cast("JsonDict", json.loads(res_path.read_text()))
+
+    if proc.returncode != 0 or not result.get("ok"):
+        error = result.get("error") or f"exit code {proc.returncode}"
+        where = f" (full log: {log_path})" if log_path is not None else ""
+        raise RuntimeError(f"{error}{where}\n--- output tail ---\n{tail(output, 2000)}")
+    result.pop("ok", None)
+    return result
+
+
+def runner_main(fn: Callable[[JsonDict], JsonDict]) -> None:
+    """Entry point shared by the ``_run_*`` modules (child side of :func:`run_runner`).
+
+    Reads the request file named in ``argv[1]``, calls ``fn(request)`` with Python
+    and C-level stdout both redirected to stderr, and writes ``{"ok": true, ...}``
+    or ``{"ok": false, "error": ...}`` to ``argv[2]``. Exits non-zero on failure.
+    """
+    if len(sys.argv) != 3:
+        print("usage: python -m <runner> <request.json> <result.json>", file=sys.stderr)
+        raise SystemExit(2)
+    req_path, res_path = Path(sys.argv[1]), Path(sys.argv[2])
+    request = cast("JsonDict", json.loads(req_path.read_text()))
+
+    # Belt and braces: the parent never hands us its stdout, but route fd 1 to
+    # stderr anyway so nothing a library prints can land anywhere surprising.
+    sys.stdout.flush()
+    os.dup2(2, 1)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = fn(request)
+        payload: JsonDict = {"ok": True, **result}
+        code = 0
+    except Exception as exc:
+        traceback.print_exc()
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        code = 1
+    res_path.write_text(json.dumps(payload))
+    sys.stderr.flush()
+    # os._exit: skip interpreter teardown, where nnU-Net's leftover worker pools
+    # and CUDA contexts occasionally hang a child that has already finished.
+    os._exit(code)
