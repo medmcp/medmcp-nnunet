@@ -1,4 +1,4 @@
-medmcp-template
+medmcp-nnunet
 Copyright 2026 The MedMCP authors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -7,17 +7,30 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Bundled third-party tools and model weights
 ------------------------------------------------------------------------------
 
-REPLACE THIS SECTION. A stack that wraps third-party tools, or that bakes their
-pretrained weights into its published image, redistributes them — each remains
-under its own license and most carry citation requirements of their own. List
-every one here, and mirror the citations in README.md.
+medmcp-nnunet wraps nnU-Net v2, which is installed in the published container
+image as a package dependency. It remains under its own license and carries its
+own citation requirement; if you use results produced with this stack in
+research, please cite it (see the "Citation" section of README.md).
 
-Use this shape (see medmcp-neuro-core's NOTICE for a filled-in example):
+  - nnU-Net v2 (every tool: list_models, predict, install_model, export_model,
+    create_dataset, plan_and_preprocess, start_training, training_status,
+    stop_training, resume_training) — self-configuring deep-learning
+    segmentation: planning, preprocessing, training and inference.
+    Apache-2.0. https://github.com/MIC-DKFZ/nnUNet (PyPI: nnunetv2 2.8.1)
+    Cite: Isensee et al., "nnU-Net: a self-configuring method for deep
+    learning-based biomedical image segmentation", Nature Methods 18(2):203-211
+    (2021). doi:10.1038/s41592-020-01008-z
 
-  - <tool name> (<the tool function that uses it>) — <one line on what it does>.
-    <License>. <upstream URL>
-    Cite: <author et al., "title", venue (year)>.
+This stack bundles no pretrained model weights. Models trained with it, or
+installed into a workspace from a zip, are subject to the license and consent
+terms of the data they were trained on.
 
-If your stack bundles nothing third-party, say so explicitly rather than
-deleting the file — "this stack bundles no third-party models or weights" is
-information, an absent NOTICE is ambiguous.
+------------------------------------------------------------------------------
+Bundled libraries
+------------------------------------------------------------------------------
+
+The Python libraries redistributed inside the container image — including
+PyTorch (BSD-3-Clause), SimpleITK, nibabel, batchgenerators and
+dynamic-network-architectures (nnU-Net's own Apache-2.0 helpers), and their
+transitive dependency closure — each remain under their own license; the full
+license texts travel with each package's distribution.
