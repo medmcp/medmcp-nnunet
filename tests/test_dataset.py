@@ -1,0 +1,185 @@
+"""Tests for create_dataset (real validation runner, tiny images) and plan_and_preprocess."""
+
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import SimpleITK as sitk  # noqa: N813
+
+from medmcp_nnunet.tools._paths import NnunetDirs
+from medmcp_nnunet.tools.dataset import create_dataset, plan_and_preprocess
+from tests.conftest import make_preprocessed
+
+LABELS = ["background", "anterior", "posterior"]
+
+
+def _write(path: Path, arr: np.ndarray, spacing: tuple[float, ...] = (1.0, 1.0, 1.0)) -> str:
+    img = sitk.GetImageFromArray(arr)
+    img.SetSpacing(spacing)  # pyright: ignore[reportUnknownMemberType]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sitk.WriteImage(img, str(path))
+    return str(path)
+
+
+def _cases(root: Path, n: int = 3, channels: int = 1) -> tuple[list[list[str] | str], list[str]]:
+    rng = np.random.default_rng(0)
+    images: list[list[str] | str] = []
+    labels: list[str] = []
+    for i in range(n):
+        chans = [
+            _write(root / f"sub{i}_ch{c}.nii.gz", rng.random((6, 7, 8)).astype(np.float32))
+            for c in range(channels)
+        ]
+        lab = np.zeros((6, 7, 8), dtype=np.uint8)
+        lab[1:3, 1:3, 1:3] = 1
+        lab[3:5, 3:5, 3:5] = 2
+        labels.append(_write(root / f"sub{i}_seg.nii.gz", lab))
+        images.append(chans)
+    return images, labels
+
+
+def test_creates_nnunet_layout(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Valid cases produce imagesTr/<case>_0000, labelsTr/<case> and dataset.json."""
+    images, labels = _cases(tmp_path / "in", n=3, channels=2)
+    r = create_dataset(12, "Toy", images, labels, ["T1", "FLAIR"], LABELS, nnunet_dir=dirs.root)
+    assert r["created"], r["errors"]
+    ds = dirs.raw / "Dataset012_Toy"
+    assert r["dataset_dir"] == str(ds)
+    assert sorted(p.name for p in (ds / "imagesTr").iterdir())[:2] == [
+        "sub0_seg_0000.nii.gz",
+        "sub0_seg_0001.nii.gz",
+    ]
+    assert len(list((ds / "labelsTr").iterdir())) == 3
+    meta: dict[str, Any] = json.loads((ds / "dataset.json").read_text())
+    assert meta["channel_names"] == {"0": "T1", "1": "FLAIR"}
+    assert meta["labels"] == {"background": 0, "anterior": 1, "posterior": 2}
+    assert meta["numTraining"] == 3 and meta["file_ending"] == ".nii.gz"
+    assert r["median_shape_xyz"] == [8, 7, 6]
+    assert r["label_voxel_counts"]["anterior"] == 3 * 8
+
+
+def test_single_channel_flat_list_and_symlinks(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A plain path per case is accepted for one channel; symlink mode links."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    flat: list[list[str] | str] = [c[0] for c in images]
+    r = create_dataset(
+        3, "Flat", flat, labels, ["CT"], LABELS, copy_mode="symlink", nnunet_dir=dirs.root
+    )
+    assert r["created"]
+    first = next((dirs.raw / "Dataset003_Flat" / "imagesTr").iterdir())
+    assert first.is_symlink()
+
+
+def test_shape_mismatch_writes_nothing(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A channel whose shape differs from its label is an error; nothing is written."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    _write(Path(images[1][0]), np.zeros((5, 7, 8), dtype=np.float32))
+    r = create_dataset(5, "Bad", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    assert not r["created"]
+    assert any("shape" in e for e in r["errors"])
+    assert not (dirs.raw / "Dataset005_Bad").exists()
+
+
+def test_label_values_out_of_range(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Label values beyond label_names are reported."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    r = create_dataset(6, "Few", images, labels, ["MRI"], ["background", "a"], nnunet_dir=dirs.root)
+    assert not r["created"]
+    assert any("label values [2]" in e for e in r["errors"])
+
+
+def test_geometry_mismatch_is_a_warning(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Different spacing between image and label warns but does not block."""
+    images, labels = _cases(tmp_path / "in", n=1)
+    _write(Path(images[0][0]), np.zeros((6, 7, 8), dtype=np.float32), spacing=(2.0, 1.0, 1.0))
+    r = create_dataset(7, "Geo", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    assert r["created"]
+    assert any("geometry" in w for w in r["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"dataset_id": 0}, "between 1 and 999"),
+        ({"dataset_name": "bad name"}, "dataset_name"),
+        ({"label_names": ["fg", "bg"]}, "background"),
+        ({"channel_names": ["T1", "T2"]}, "channel"),
+        ({"labels": []}, "labels"),
+    ],
+)
+def test_argument_validation(
+    dirs: NnunetDirs, tmp_path: Path, kwargs: dict[str, Any], match: str
+) -> None:
+    """Inconsistent arguments are rejected before any work."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    args: dict[str, Any] = {
+        "dataset_id": 8,
+        "dataset_name": "X",
+        "images": images,
+        "labels": labels,
+        "channel_names": ["MRI"],
+        "label_names": LABELS,
+        "nnunet_dir": dirs.root,
+    }
+    args.update(kwargs)
+    with pytest.raises(ValueError, match=match):
+        create_dataset(**args)
+
+
+def test_missing_file_and_id_clash(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A missing input or a re-used dataset id is refused."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    with pytest.raises(FileNotFoundError):
+        create_dataset(
+            9, "X", [["/nope.nii.gz"], images[1]], labels, ["MRI"], LABELS, nnunet_dir=dirs.root
+        )
+    (dirs.results / "Dataset009_Other").mkdir()
+    with pytest.raises(ValueError, match="already used"):
+        create_dataset(9, "X", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+
+
+def test_existing_dataset_needs_overwrite(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Re-creating a dataset requires overwrite=True."""
+    images, labels = _cases(tmp_path / "in", n=2)
+    create_dataset(10, "Again", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    with pytest.raises(FileExistsError):
+        create_dataset(10, "Again", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    r = create_dataset(
+        10, "Again", images, labels, ["MRI"], LABELS, overwrite=True, nnunet_dir=dirs.root
+    )
+    assert r["created"]
+
+
+def test_plan_and_preprocess_builds_cli_and_summarises(dirs: NnunetDirs) -> None:
+    """The nnU-Net CLI is called with the right flags; the plans are summarised."""
+    make_preprocessed(dirs, configurations=("2d", "3d_fullres"))
+    calls: list[dict[str, Any]] = []
+
+    def fake_runner(module: str, request: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls.append({"module": module, "request": request, **kw})
+        return {}
+
+    with patch("medmcp_nnunet.tools.dataset.run_runner", side_effect=fake_runner):
+        r = plan_and_preprocess(
+            "4", configurations=["3d_fullres"], num_processes=2, nnunet_dir=dirs.root
+        )
+    (call,) = calls
+    assert call["module"] == "medmcp_nnunet.tools._run_cli"
+    argv = call["request"]["argv"]
+    assert argv[:4] == ["-d", "4", "-c", "3d_fullres"]
+    assert "--verify_dataset_integrity" in argv and "-np" in argv
+    assert call["env"]["nnUNet_raw"] == str(dirs.raw)
+    assert Path(call["log_path"]).parent == dirs.preprocessed / "Dataset004_Hippocampus"
+    assert r["plans"] == "nnUNetPlans"
+    assert r["preprocessed_configurations"] == ["3d_fullres"]
+    assert r["configurations"]["3d_fullres"]["network"] == "PlainConvUNet"
+
+
+def test_plan_requires_raw_dataset(dirs: NnunetDirs) -> None:
+    """Planning a dataset without dataset.json fails clearly."""
+    (dirs.preprocessed / "Dataset004_Hippocampus").mkdir()
+    with pytest.raises(FileNotFoundError, match="create_dataset"):
+        plan_and_preprocess("4", nnunet_dir=dirs.root)

@@ -1,9 +1,25 @@
-"""Smoke tests — the template must pass CI out of the box."""
+"""Smoke tests: the server registers its tools and satisfies autodiscovery."""
+
+import subprocess
+import sys
 
 import pytest
 
 from medmcp_nnunet import __version__
 from medmcp_nnunet.server import mcp
+
+EXPECTED_TOOLS = {
+    "list_models",
+    "predict",
+    "install_model",
+    "export_model",
+    "create_dataset",
+    "plan_and_preprocess",
+    "start_training",
+    "training_status",
+    "stop_training",
+    "resume_training",
+}
 
 
 def test_version_is_string() -> None:
@@ -13,19 +29,29 @@ def test_version_is_string() -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_has_tools() -> None:
-    """The MCP server exposes at least one registered tool."""
+async def test_server_registers_expected_tools() -> None:
+    """Exactly the documented tool surface is registered."""
     tools = await mcp.list_tools()
-    assert len(tools) > 0, "No tools registered on the MCP server"
+    assert {t.name for t in tools} == EXPECTED_TOOLS
+
+
+def test_server_does_not_import_heavy_libraries() -> None:
+    """Importing the server must not pull in torch / nnU-Net / SimpleITK / numpy.
+
+    They print to stdout (the JSON-RPC channel) and slow start-up; they belong in
+    the child processes only. Checked in a fresh interpreter, since other tests
+    import them.
+    """
+    code = (
+        "import sys, medmcp_nnunet.server, medmcp_nnunet.job; "
+        "print(sorted(m for m in ('torch', 'nnunetv2', 'SimpleITK', 'numpy') if m in sys.modules))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]", out.stdout
 
 
 def test_server_config_satisfies_autodiscovery() -> None:
-    """`server_config()` is the contract with the medmcp core's discovery.
-
-    The core reads these keys to build the stack's entry in the agent's config;
-    a missing or misspelled one means the stack is silently not discovered, with
-    no error anywhere. Cheap to assert, expensive to debug.
-    """
+    """`server_config()` is the contract with the medmcp core's discovery."""
     from pathlib import Path
 
     from medmcp_nnunet.server import server_config
@@ -45,3 +71,18 @@ def test_server_config_satisfies_autodiscovery() -> None:
         if value is not None:
             assert isinstance(value, (int, float)), f"{key} must be a number"
             assert value > 0, f"{key} must be positive"
+
+
+def test_skills_have_matching_names() -> None:
+    """Each skill's frontmatter ``name`` matches its directory."""
+    from pathlib import Path
+
+    from medmcp_nnunet.server import server_config
+
+    root = Path(str(server_config()["skills_path"]))
+    dirs = sorted(p for p in root.iterdir() if p.is_dir())
+    assert [d.name for d in dirs] == ["nnunet-inference", "nnunet-training"]
+    for d in dirs:
+        text = (d / "SKILL.md").read_text()
+        assert text.startswith("---\n")
+        assert f"\nname: {d.name}\n" in text

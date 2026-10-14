@@ -1,0 +1,89 @@
+"""Shared fixtures: a throwaway nnU-Net folder tree."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from medmcp_nnunet.tools._paths import NnunetDirs, resolve_dirs
+
+
+@pytest.fixture
+def dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> NnunetDirs:
+    """Resolved, created nnU-Net folders under tmp_path (no ambient env leaks in)."""
+    for var in (
+        "nnUNet_raw",
+        "nnUNet_preprocessed",
+        "nnUNet_results",
+        "MEDMCP_NNUNET_DIR",
+        "MEDMCP_WORKSPACE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    d = resolve_dirs(tmp_path / "nnunet")
+    d.ensure()
+    return d
+
+
+def make_model(
+    dirs: NnunetDirs,
+    dataset: str = "Dataset004_Hippocampus",
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetPlans",
+    configuration: str = "3d_fullres",
+    folds: dict[str, list[str]] | None = None,
+    channels: list[str] | None = None,
+) -> Path:
+    """Create a fake trained-model folder; ``folds`` maps fold -> checkpoint names."""
+    mdir = dirs.results / dataset / f"{trainer}__{plans}__{configuration}"
+    mdir.mkdir(parents=True)
+    (mdir / "plans.json").write_text(json.dumps({"configurations": {configuration: {}}}))
+    ch = channels or ["MRI"]
+    (mdir / "dataset.json").write_text(
+        json.dumps(
+            {
+                "channel_names": {str(i): c for i, c in enumerate(ch)},
+                "labels": {"background": 0, "anterior": 1, "posterior": 2},
+                "file_ending": ".nii.gz",
+            }
+        )
+    )
+    (mdir / "dataset_fingerprint.json").write_text("{}")
+    for fold, ckpts in (folds or {"0": ["checkpoint_final.pth"]}).items():
+        fdir = mdir / f"fold_{fold}"
+        (fdir / "validation").mkdir(parents=True)
+        for c in ckpts:
+            (fdir / c).write_bytes(b"x")
+        if "checkpoint_final.pth" in ckpts:
+            (fdir / "progress.png").write_bytes(b"png")
+            (fdir / "validation" / "summary.json").write_text(
+                json.dumps({"foreground_mean": {"Dice": 0.8123}})
+            )
+    return mdir
+
+
+def make_preprocessed(
+    dirs: NnunetDirs,
+    dataset: str = "Dataset004_Hippocampus",
+    plans: str = "nnUNetPlans",
+    configurations: tuple[str, ...] = ("2d", "3d_fullres"),
+) -> None:
+    """Create a fake raw dataset + plans file + preprocessed data folders."""
+    (dirs.raw / dataset).mkdir(parents=True, exist_ok=True)
+    (dirs.raw / dataset / "dataset.json").write_text(
+        json.dumps({"channel_names": {"0": "MRI"}, "labels": {"background": 0, "a": 1}})
+    )
+    pre = dirs.preprocessed / dataset
+    pre.mkdir(parents=True, exist_ok=True)
+    cfgs = {}
+    for c in configurations:
+        data_id = f"{plans}_{c}"
+        (pre / data_id).mkdir(exist_ok=True)
+        cfgs[c] = {
+            "data_identifier": data_id,
+            "patch_size": [40, 56] if c == "2d" else [40, 56, 40],
+            "batch_size": 9,
+            "spacing": [1.0, 1.0, 1.0],
+            "median_image_size_in_voxels": [36, 50, 35],
+            "architecture": {"network_class_name": "x.PlainConvUNet"},
+        }
+    (pre / f"{plans}.json").write_text(json.dumps({"configurations": cfgs}))
