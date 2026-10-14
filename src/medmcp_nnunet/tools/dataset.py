@@ -273,9 +273,8 @@ def plan_and_preprocess(
             "3d_fullres"]``. ``3d_lowres`` only exists for large images (needed for
             the cascade). Configurations the plans do not define are skipped.
         planner: ``"ExperimentPlanner"`` (default; plans ``nnUNetPlans``) or a
-            residual-encoder preset ``"nnUNetPlannerResEncM"`` (~9-11 GB VRAM),
-            ``"nnUNetPlannerResEncL"`` (~24 GB), ``"nnUNetPlannerResEncXL"`` (~40 GB),
-            which upstream recommends over the default UNet.
+            residual-encoder preset ``"nnUNetPlannerResEncM"`` / ``"...L"`` /
+            ``"...XL"`` (VRAM targets 8 / 24 / 40 GB; the default targets 8 GB).
         verify_dataset_integrity: Run nnU-Net's dataset checks first (recommended).
         num_processes: Worker processes for preprocessing (default: nnU-Net's, 8 for
             2d and 4 for 3d). Lower it if the machine runs out of RAM.
