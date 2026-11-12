@@ -110,6 +110,7 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--checkpoint-every", type=int, default=5)
     t.add_argument("--num-workers", type=int, default=None)
     t.add_argument("--pretrained-weights", default=None)
+    t.add_argument("--num-epochs", type=int, default=None, help="override the trainer's")
     t.add_argument("--npz", action="store_true", help="also save validation softmax")
     t.add_argument("--nnunet-dir", default=None, help="root holding raw/preprocessed/results")
     return p
@@ -153,6 +154,7 @@ def train(args: argparse.Namespace) -> int:
         "num_workers": args.num_workers,
         "pretrained_weights": args.pretrained_weights,
         "npz": bool(args.npz),
+        "num_epochs": args.num_epochs,
     }
     now = time.time()
     attempts.append({"started_at": now, "continue_training": request["continue_training"]})
@@ -204,6 +206,7 @@ def train(args: argparse.Namespace) -> int:
         shm = job.state.get("shm_bytes")
         if (
             (job.state.get("num_workers") or 0) > 0
+            and job.state.get("batch_transport") == "shm"
             and isinstance(shm, int)
             and shm < 2**30
             and "worker" in error.lower()
