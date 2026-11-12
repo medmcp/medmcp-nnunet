@@ -133,13 +133,13 @@ def export_case(
     out: dict = {}
     if predictor.device.type == "cuda" and mode != "cpu" and reason is None:
         t0 = time.perf_counter()
+        seg = None
         try:
             seg = _segment_on_device(predictor, logits, props)
         except Exception as exc:
             if not is_oom(exc) or mode == "gpu":
                 raise
-            empty_cache(predictor.device)
-        else:
+        if seg is not None:
             t1 = time.perf_counter()
             _write(predictor, seg, props, ofile)
             out["export_device"] = "cuda"
@@ -147,6 +147,8 @@ def export_case(
                 out["resample_argmax"] = t1 - t0
                 out["write"] = time.perf_counter() - t1
             return out
+        # After the except block, whose traceback held the device tensors.
+        empty_cache(predictor.device)
     t0 = time.perf_counter()
     export_prediction_from_logits(
         logits.cpu(),

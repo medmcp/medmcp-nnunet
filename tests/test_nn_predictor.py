@@ -183,3 +183,44 @@ def test_falls_back_to_upstream_cpu_arrays_when_no_tile_fits() -> None:
     pred.budget = 1
     close(pred.predict_sliding_window_return_logits(img), ref)
     assert pred.last_plan == "cpu"
+
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+
+
+def make_cuda(cls: type, net: torch.nn.Module, patch, heads: int, mirror=None) -> Any:
+    """A CUDA predictor of class ``cls`` (perform_everything_on_device)."""
+    pred = cls(
+        tile_step_size=0.5,
+        use_gaussian=True,
+        use_mirroring=mirror is not None,
+        perform_everything_on_device=True,
+        device=torch.device("cuda"),
+        verbose=False,
+        allow_tqdm=False,
+    )
+    return setup(pred, net, patch, heads, mirror)
+
+
+class SmallBudget(fp.FastPredictor):
+    """The real planner on the GPU, but with only a few regions' worth of budget."""
+
+    def _budget(self, reserve: int) -> int:
+        return 5000 * fp.region_bytes(3, 1)  # one 16^3 tile per chunk
+
+
+@cuda
+@pytest.mark.parametrize("cls", [fp.FastPredictor, SmallBudget])
+def test_cuda_matches_upstream(cls: type) -> None:
+    """On the GPU (real memory queries and peak measurement), full and chunked."""
+    net, img = net3d(), image(40, 37, 29)
+    ref = make_cuda(nnUNetPredictor, net, (16, 16, 16), 3, (0, 1, 2))
+    expected = ref.predict_sliding_window_return_logits(img).cpu()
+    pred = make_cuda(cls, net, (16, 16, 16), 3, (0, 1, 2))
+    out = pred.predict_sliding_window_return_logits(img)
+    assert (
+        pred.last_plan == "gpu"
+        if cls is fp.FastPredictor
+        else pred.last_plan.startswith("chunked:")
+    )
+    close(out.cpu(), expected)

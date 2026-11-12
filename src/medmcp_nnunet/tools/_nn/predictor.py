@@ -12,10 +12,11 @@ subclass, after TPTBox's predictor, plans first:
   (:mod:`medmcp_nnunet.tools._nn.export`).
 - Otherwise it splits the image into chunks (:mod:`medmcp_nnunet.tools._tiling`) and
   accumulates each chunk on the GPU, adding it into CPU arrays once per chunk.
-- An out-of-memory error shrinks a per-device safety factor and re-plans the same
-  image; the factor persists for the process (the persistent predict worker), so
-  later images start with the smaller budget. Only after three failures does it use
-  upstream's CPU result arrays. Other errors are raised, not retried on the CPU.
+- An out-of-memory error shrinks a per-device safety factor (down to a floor) and
+  re-plans the same image; the factor persists for the process (the persistent
+  predict worker), so later images start with the smaller budget. Only after three
+  failures does it use upstream's CPU result arrays. Other errors are raised, not
+  retried on the CPU.
 - Folds share one accumulator: the tile counts are added once per fold, so the
   division at the end is the ensemble mean and needs no CPU fp16 sums. (Weighting
   each fold by 1/F instead would push the fp16 gaussian at tile borders into
@@ -43,6 +44,9 @@ from torch._dynamo import OptimizedModule
 from medmcp_nnunet.tools._tiling import axis_starts, gpu_budget, plan_chunks, region_bytes
 
 DEFAULT_SAFETY = 0.9
+# An OOM shrinks the factor by this much, down to the floor, so one unlucky image
+# cannot leave every later image with too small a budget for even one tile.
+_SHRINK, _MIN_SAFETY = 0.75, 0.5
 # Per device, for the lifetime of the process (shared by every predictor in it).
 _SAFETY: dict[str, float] = {}
 _MAX_OOM_RETRIES = 3
@@ -145,15 +149,16 @@ class FastPredictor(nnUNetPredictor):
         return self._net_peak[key] + 3 * n_in * prod(patch) * 4
 
     def _budget(self, reserve: int) -> int:
-        dev = self.device
-        free, total = torch.cuda.mem_get_info(dev)
+        # get_per_process_memory_fraction wants an index, not a bare torch.device("cuda")
+        idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
+        free, total = torch.cuda.mem_get_info(idx)
         return gpu_budget(
             free=free,
             total=total,
-            reserved=torch.cuda.memory_reserved(dev),
-            allocated=torch.cuda.memory_allocated(dev),
-            fraction=torch.cuda.get_per_process_memory_fraction(dev),
-            safety=_SAFETY.get(str(dev), DEFAULT_SAFETY),
+            reserved=torch.cuda.memory_reserved(idx),
+            allocated=torch.cuda.memory_allocated(idx),
+            fraction=torch.cuda.get_per_process_memory_fraction(idx),
+            safety=_SAFETY.get(str(self.device), DEFAULT_SAFETY),
             reserve=reserve,
         )
 
@@ -198,8 +203,10 @@ class FastPredictor(nnUNetPredictor):
             except Exception as exc:
                 if not is_oom(exc):
                     raise
-                empty_cache(self.device)
-                _SAFETY[key] = _SAFETY.get(key, DEFAULT_SAFETY) * 0.75
+            # Out here, not in the except block: the traceback's frames hold the failed
+            # attempt's tensors until the block ends, so empty_cache could not free them.
+            empty_cache(self.device)
+            _SAFETY[key] = max(_MIN_SAFETY, _SAFETY.get(key, DEFAULT_SAFETY) * _SHRINK)
         # Not even one tile's region fits, or three OOMs: upstream's CPU result arrays.
         self.last_plan = "cpu"
         empty_cache(self.device)
