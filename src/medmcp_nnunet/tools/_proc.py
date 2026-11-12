@@ -15,13 +15,15 @@ persistent worker through :func:`serve_main`; the parent side of that is
 """
 
 import contextlib
+import importlib.util
 import json
 import os
 import select
 import sys
 import tempfile
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,13 +32,33 @@ JsonDict = dict[str, Any]
 # How much of a failed child's output to quote back in the error.
 _TAIL_CHARS = 4000
 
+SMAUGLAB_TRAINER = "nnUNetTrainerDAExtGPU"
+# Folder of trainer shims for nnU-Net's nnUNet_extTrainer lookup.
+_EXT_TRAINERS = Path(__file__).resolve().parents[1] / "_ext_trainers"
+
+
+def smauglab_spec() -> ModuleSpec | None:
+    """Import spec of the optional SmaugLab package, if installed (does not import it)."""
+    return importlib.util.find_spec("smauglab")
+
+
+def with_ext_trainers(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Add the SmaugLab trainer shim to ``nnUNet_extTrainer`` when SmaugLab is installed."""
+    if smauglab_spec() is not None:
+        paths = [p for p in env.get("nnUNet_extTrainer", "").split(os.pathsep) if p]
+        if str(_EXT_TRAINERS) not in paths:
+            paths.append(str(_EXT_TRAINERS))
+        env["nnUNet_extTrainer"] = os.pathsep.join(paths)
+    return env
+
 
 def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for an nnU-Net child process.
 
     ``nnUNet_compile`` defaults to off: nnU-Net enables ``torch.compile`` by default
     on CUDA, which needs triton (no aarch64 wheel; the lock excludes it there) and a
-    C compiler (not in the image). Set it explicitly to opt back in.
+    C compiler (not in the image). Set it explicitly to opt back in. With SmaugLab
+    installed, its trainer is made findable (:func:`with_ext_trainers`).
     """
     env = dict(os.environ)
     env.setdefault("nnUNet_compile", "f")
@@ -44,6 +66,7 @@ def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     if extra:
         env.update(extra)
+    with_ext_trainers(env)
     return env
 
 

@@ -50,6 +50,18 @@ dependencies = [
     "torch==2.7.1",
 ]
 
+[project.optional-dependencies]
+# SmaugLab (GPL-3.0): domain-generalization augmentations for nnU-Net training
+# (trainer nnUNetTrainerDAExtGPU). Optional so the package itself never requires a GPL
+# component; the published image installs it. The stack reaches it only through
+# nnU-Net's trainer lookup (nnUNet_extTrainer -> medmcp_nnunet/_ext_trainers).
+# torchvision is declared so the cu128 index pin below applies to it; it must match
+# torch 2.7.1.
+smauglab = [
+    "smauglab>=2.0,<2.1",
+    "torchvision==0.22.1",
+]
+
 [project.scripts]
 medmcp-nnunet = "medmcp_nnunet.server:main"
 # Standalone background-job entrypoint (training). Needs nothing from the MCP server,
@@ -102,6 +114,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
 
 [tool.ruff]
 line-length = 100
@@ -142,7 +155,12 @@ include = ["src", "tests"]
 # import) wrap nnU-Net and torch, which ship no stubs and cause spurious
 # reportUnknown* errors throughout -- exclude them rather than annotate every line.
 # Everything the MCP server itself runs is checked.
-exclude = ["src/medmcp_nnunet/tools/_run_*.py", "src/medmcp_nnunet/tools/_nn"]
+exclude = [
+    "src/medmcp_nnunet/tools/_run_*.py",
+    "src/medmcp_nnunet/tools/_nn",
+    # GPL-3.0 shim re-exporting SmaugLab's trainer (optional extra, no stubs).
+    "src/medmcp_nnunet/_ext_trainers",
+]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 # SimpleITK and nnU-Net ship no stub packages and none exist on typeshed.

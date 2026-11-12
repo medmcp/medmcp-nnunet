@@ -24,6 +24,7 @@ The job's files are in ``<nnunet_dir>/jobs/<job_id>/`` (see
 import argparse
 import contextlib
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -35,6 +36,7 @@ from typing import Any
 
 from medmcp_nnunet.tools import _jobs
 from medmcp_nnunet.tools._paths import find_dataset_name, resolve_dirs
+from medmcp_nnunet.tools._proc import with_ext_trainers
 
 JsonDict = dict[str, Any]
 
@@ -111,9 +113,21 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--num-workers", type=int, default=None)
     t.add_argument("--pretrained-weights", default=None)
     t.add_argument("--num-epochs", type=int, default=None, help="override the trainer's")
+    t.add_argument("--smauglab-config", default=None, help="SmaugLab JSON config to train with")
     t.add_argument("--npz", action="store_true", help="also save validation softmax")
     t.add_argument("--nnunet-dir", default=None, help="root holding raw/preprocessed/results")
     return p
+
+
+def _job_copy(jdir: Path, config: str | None) -> str | None:
+    """Keep the SmaugLab config with the job, so a resume trains with the same one."""
+    if not config:
+        return None
+    copy = jdir / "smauglab_config.json"
+    if Path(config).resolve() != copy.resolve():
+        jdir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(config, copy)
+    return str(copy)
 
 
 def train(args: argparse.Namespace) -> int:
@@ -155,6 +169,7 @@ def train(args: argparse.Namespace) -> int:
         "pretrained_weights": args.pretrained_weights,
         "npz": bool(args.npz),
         "num_epochs": args.num_epochs,
+        "smauglab_config": _job_copy(jdir, args.smauglab_config),
     }
     now = time.time()
     attempts.append({"started_at": now, "continue_training": request["continue_training"]})
@@ -190,6 +205,9 @@ def train(args: argparse.Namespace) -> int:
     # nnU-Net reads its folders from the environment, and its own __main__ pins the
     # BLAS pools to one thread (the DA workers provide the parallelism).
     os.environ.update(dirs.env())
+    with_ext_trainers(os.environ)
+    if request["smauglab_config"]:
+        os.environ["SMAUGLAB_PARAMS_JSON"] = request["smauglab_config"]
     os.environ.setdefault("nnUNet_compile", "f")
     os.environ.setdefault("MPLBACKEND", "Agg")
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
