@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
-from medmcp_nnunet.tools import _jobs
+from medmcp_nnunet.tools import _jobs, _worker
 from medmcp_nnunet.tools._paths import (
     NnunetDirs,
     find_dataset_name,
@@ -228,6 +228,8 @@ def _start(
     if current is not None and _jobs.effective_status(current) in _jobs.ACTIVE:
         raise RuntimeError(f"Job {job_id} is already running; use training_status to follow it.")
 
+    # The predict worker may hold the model and its CUDA context on the same GPU.
+    _worker.stop_predict_worker()
     proc = _launch(dirs, job_id, request, continue_training=continue_training)
     seen = _watch_startup(dirs, job_id, proc)
     out = _fold_folder(

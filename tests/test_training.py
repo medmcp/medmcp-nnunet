@@ -98,6 +98,24 @@ def test_start_training_launches_detached_job(
     assert "resume_training" in r["_render"]
 
 
+def test_start_stops_predict_worker(
+    dirs: NnunetDirs, fake_popen: type[FakePopen], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Launching a job first stops the predict worker, which may hold the GPU."""
+    order: list[str] = []
+    monkeypatch.setattr(training._worker, "stop_predict_worker", lambda: order.append("stop"))  # pyright: ignore[reportPrivateUsage]
+    real_init = FakePopen.__init__
+
+    def init(self: FakePopen, cmd: list[str], **kw: Any) -> None:
+        order.append("launch")
+        real_init(self, cmd, **kw)
+
+    monkeypatch.setattr(FakePopen, "__init__", init)
+    make_preprocessed(dirs)
+    _start(dirs)
+    assert order == ["stop", "launch"]
+
+
 def test_start_requires_preprocessing(dirs: NnunetDirs, fake_popen: type[FakePopen]) -> None:
     """No plans / no preprocessed configuration: refused with the fix."""
     (dirs.raw / "Dataset004_Hippocampus").mkdir()
