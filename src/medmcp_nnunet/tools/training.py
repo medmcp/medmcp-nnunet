@@ -22,14 +22,14 @@ import time
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
-from medmcp_nnunet.tools import _jobs, _worker
+from medmcp_nnunet.tools import _jobs, _proc, _worker
 from medmcp_nnunet.tools._paths import (
     NnunetDirs,
     find_dataset_name,
     model_folder_name,
     resolve_dirs,
 )
-from medmcp_nnunet.tools._proc import child_env, read_tail
+from medmcp_nnunet.tools._proc import SMAUGLAB_TRAINER, child_env, read_tail
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
 JsonDict = dict[str, Any]
@@ -100,7 +100,10 @@ def _fold_folder(
     return dirs.results / dataset / model_folder_name(trainer, plans, config) / f"fold_{fold}"
 
 
-def _check_preprocessed(dirs: NnunetDirs, dataset: str, plans: str, configuration: str) -> None:
+def _check_preprocessed(
+    dirs: NnunetDirs, dataset: str, plans: str, configuration: str
+) -> dict[str, Any]:
+    """Refuse unplanned/unpreprocessed data; return the (inherited) configuration."""
     plans_file = dirs.preprocessed / dataset / f"{plans}.json"
     if not plans_file.is_file():
         raise FileNotFoundError(
@@ -122,6 +125,7 @@ def _check_preprocessed(dirs: NnunetDirs, dataset: str, plans: str, configuratio
             f"Preprocessed data for {configuration!r} ({dirs.preprocessed / dataset / data_id}) "
             f"is missing: run plan_and_preprocess with configurations=[{configuration!r}]."
         )
+    return {**parent_cfg, **cfg}
 
 
 def _launch(
@@ -164,6 +168,8 @@ def _launch(
         cmd += ["--pretrained-weights", str(request["pretrained_weights"])]
     if request.get("num_epochs"):
         cmd += ["--num-epochs", str(request["num_epochs"])]
+    if request.get("smauglab_config"):
+        cmd += ["--smauglab-config", str(request["smauglab_config"])]
     # When nnU-Net's folders came from the nnUNet_* environment, the job inherits it.
     env = child_env(dirs.env())
     with (jdir / _jobs.LOG_FILE).open("ab") as log:
@@ -280,6 +286,7 @@ def start_training(
     checkpoint_every: int = 5,
     num_workers: int | None = None,
     num_epochs: int | None = None,
+    smauglab_config: str | None = None,
     pretrained_weights: Path | None = None,
     overwrite: bool = False,
     allow_concurrent: bool = False,
@@ -316,6 +323,13 @@ def start_training(
             0 = single-threaded.
         num_epochs: Train this many epochs instead of the trainer's own count
             (``nnUNetTrainer``: 1000). Each epoch is 250 iterations.
+        smauglab_config: Train with SmaugLab's domain-generalization augmentations
+            (trainer ``nnUNetTrainerDAExtGPU``; needs the ``[smauglab]`` extra, which
+            the published image has). ``"paper"`` (the "One Sequence to Segment
+            Them All" setup), ``"default"`` (SmaugLab's packaged default), the name
+            of another config shipped with SmaugLab, or a path to a SmaugLab JSON
+            config. The GPU augmentations are 3D only. Models trained this way
+            predict without test-time mirroring.
         pretrained_weights: Optional nnU-Net checkpoint to fine-tune from.
         overwrite: Start from scratch even if this fold already has checkpoints
             (they are overwritten). Without it, an existing fold is refused.
@@ -334,7 +348,24 @@ def start_training(
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
     name = find_dataset_name(dirs, dataset)
-    _check_preprocessed(dirs, name, plans, configuration)
+    conf = _check_preprocessed(dirs, name, plans, configuration)
+    smauglab_file = None
+    if smauglab_config is not None:
+        smauglab_file = _smauglab_config_file(smauglab_config)
+        if trainer not in ("nnUNetTrainer", SMAUGLAB_TRAINER):
+            raise ValueError(
+                f"SmaugLab trains with its own trainer class {SMAUGLAB_TRAINER}; leave "
+                f"trainer at its default (got {trainer!r}). Use num_epochs for a shorter run."
+            )
+        trainer = SMAUGLAB_TRAINER
+        payload: dict[str, Any] = json.loads(smauglab_file.read_text())
+        gpu_section: dict[str, Any] = payload.get("GPU", {})
+        if len(conf.get("patch_size", [])) == 2 and any(not k.startswith("_") for k in gpu_section):
+            raise ValueError(
+                f"{smauglab_file.name} has GPU augmentations, which are 3D only; "
+                f"{configuration!r} is a 2D configuration. Use a 3D configuration or a "
+                "config without a GPU section."
+            )
     fold = str(fold).strip()
     if fold not in {"0", "1", "2", "3", "4", "all"} and not fold.isdigit():
         raise ValueError(f"fold must be 0-4 or 'all', got {fold!r}")
@@ -358,9 +389,36 @@ def start_training(
         "checkpoint_every": max(1, int(checkpoint_every)),
         "num_workers": num_workers,
         "num_epochs": num_epochs,
+        "smauglab_config": str(smauglab_file) if smauglab_file else None,
         "pretrained_weights": str(pretrained_weights) if pretrained_weights else None,
     }
     return _start(dirs, request, continue_training=False, allow_concurrent=allow_concurrent)
+
+
+SMAUGLAB_CONFIGS = {
+    "paper": "transform_params_one-sequence-to-segment-them-all.json",
+    "default": "transform_params_gpu.json",
+}
+
+
+def _smauglab_config_file(value: str) -> Path:
+    """Resolve an alias, a config name shipped with SmaugLab, or a path."""
+    spec = _proc.smauglab_spec()
+    if spec is None or not spec.submodule_search_locations:
+        raise ValueError(
+            "smauglab_config needs SmaugLab, which is not installed here: install "
+            "medmcp-nnunet[smauglab] (the published image includes it)."
+        )
+    shipped = Path(next(iter(spec.submodule_search_locations))) / "configs"
+    name = SMAUGLAB_CONFIGS.get(value, value)
+    for candidate in (shipped / name, shipped / f"{name}.json", Path(value).expanduser()):
+        if candidate.is_file():
+            return candidate.resolve()
+    available = sorted(p.stem for p in shipped.glob("*.json"))
+    raise FileNotFoundError(
+        f"No SmaugLab config {value!r}: use 'paper', 'default', a path to a JSON config, "
+        f"or one of SmaugLab's shipped configs: {', '.join(available)}"
+    )
 
 
 def _check_epochs(num_epochs: int | None) -> None:

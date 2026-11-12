@@ -36,8 +36,11 @@ WORKDIR /app
 # Dependencies only, before the source is copied, so this multi-gigabyte layer's
 # cache key is pyproject.toml + uv.lock and a code change does not reinstall torch.
 COPY pyproject.toml uv.lock README.md LICENSE ./
+# --extra smauglab: SmaugLab (GPL-3.0) augmentations for training; the
+# package itself keeps it optional. Both syncs need the flag, or the second one
+# uninstalls it again.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project \
+    uv sync --frozen --no-dev --no-install-project --extra smauglab \
  && find /app/.venv -name '__pycache__' -type d -prune -exec rm -rf {} + \
  && find /app/.venv -name '*.a' -delete
 
@@ -48,12 +51,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN /app/.venv/bin/python -c \
     "import nnunetv2.run.run_training, nnunetv2.inference.predict_from_raw_data, \
 nnunetv2.experiment_planning.plan_and_preprocess_entrypoints, \
-nnunetv2.model_sharing.model_export, matplotlib.pyplot, SimpleITK"
+nnunetv2.model_sharing.model_export, matplotlib.pyplot, SimpleITK, \
+smauglab.trainers.nnUNetTrainerDAExt"
 
 # The source, and the project itself, last: everything above depends only on the lock.
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev \
+    uv sync --frozen --no-dev --extra smauglab \
  && find /app/.venv -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 ENV PATH=/app/.venv/bin:$PATH \

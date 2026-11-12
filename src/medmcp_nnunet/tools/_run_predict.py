@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from medmcp_nnunet.tools._proc import runner_main, serve_main
+from medmcp_nnunet.tools._proc import SMAUGLAB_TRAINER, runner_main, serve_main
 
 JsonDict = dict[str, Any]
 
@@ -50,6 +50,32 @@ def _checkpoint_files(req: JsonDict) -> list[Path]:
     if folds is None:
         return sorted(mdir.glob(f"fold_*/{req['checkpoint']}"))
     return [mdir / f"fold_{f}" / req["checkpoint"] for f in folds]
+
+
+def _find_trainer_without_smauglab() -> None:
+    """Let SmaugLab-trained models predict where SmaugLab is not installed.
+
+    nnU-Net builds the network through the trainer class named in the checkpoint.
+    SmaugLab's trainer changes augmentation only, not ``build_network_architecture``,
+    so nnU-Net's base trainer builds the identical network.
+    """
+    import nnunetv2.inference.predict_from_raw_data as upstream
+    from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+    find = upstream.recursive_find_trainer_class_by_name
+    if getattr(find, "_medmcp", False):
+        return
+
+    def lookup(name: str):
+        try:
+            return find(name)
+        except RuntimeError:
+            if name == SMAUGLAB_TRAINER:
+                return nnUNetTrainer
+            raise
+
+    lookup._medmcp = True
+    upstream.recursive_find_trainer_class_by_name = lookup
 
 
 def _predictor(req: JsonDict, device: str):
@@ -81,6 +107,7 @@ def _predictor(req: JsonDict, device: str):
             allow_tqdm=False,
         )
         folds = req["folds"]
+        _find_trainer_without_smauglab()
         pred.initialize_from_trained_model_folder(
             req["model_dir"],
             use_folds=None if folds is None else tuple(f if f == "all" else int(f) for f in folds),
