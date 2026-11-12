@@ -40,10 +40,15 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
   view, similar resolution. Do not run a brain-MRI model on CT, or a T1 model on a
   FLAIR. If unsure, check the model's `dataset.json` (channel names and labels) and
   ask the user.
-- **Several cases at once** go in one `predict` call (the model loads once).
-  Very large batches can hit the tool timeout (2 h); split them.
+- **Several cases at once** go in one `predict` call. The model also stays loaded
+  for 10 minutes after a call (`model_reused` in the result), so a follow-up call
+  with the same model starts at once. Very large batches can hit the tool timeout
+  (2 h); split them.
 - **Speed**: `use_mirroring=False` is several times faster with a small quality
   cost; CPU inference is very slow for 3D models -- the result reports the device.
+  Images too large for the GPU are split into chunks on the GPU
+  (`accumulation: "chunked:<n>"`), which is normal; `"cpu"` there means even that
+  did not fit and the case was slow -- mention it.
 - **Cascade models** (`3d_cascade_fullres`) are not supported by `predict` yet;
   use the `3d_fullres` or `3d_lowres` model.
 - **Sharing a model**: `export_model` writes nnU-Net's standard zip (installable
