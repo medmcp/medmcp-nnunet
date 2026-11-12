@@ -23,15 +23,15 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 | Tool name | Description | Inputs | Outputs |
 |---|---|---|---|
 | `list_models` | Trained models and datasets in the workspace | `dataset?` | Per model: dataset, trainer, plans, configuration, input channels, labels, folds with checkpoints and validation Dice; per dataset: preprocessed configurations |
-| `predict` | Segment cases with a trained model (fold ensemble) | `images: list[list[path]]` (channels per case, in the model's order), `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_<Dataset>_seg<ending>` per case, label legend, device, timing |
+| `predict` | Segment cases with a trained model (fold ensemble) | `images: list[list[path]]` (channels per case, in the model's order), `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_<Dataset>_seg<ending>` per case, label legend, device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
 | `install_model` | Install an exported model zip into the workspace's results folder | `zip_path`, `overwrite` | Installed models (as `list_models`) |
 | `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path and size |
 | `create_dataset` | Validate image/label files and assemble `DatasetXXX_Name` (imagesTr / labelsTr / dataset.json) | `dataset_id`, `dataset_name`, `images: list[list[path]]`, `labels`, `channel_names`, `label_names`, `case_ids?`, `copy_mode`, `overwrite` | Dataset folder, case count, median shape/spacing, voxels per label, errors / warnings |
 | `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) | `dataset`, `configurations` (default `2d`, `3d_fullres`), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?`, `gpu_memory_target_gb?`, `clean` | Plans identifier, per configuration patch/batch size, spacing, network; elapsed time; log |
-| `start_training` | Start training one fold **in the background**; returns at once | `dataset`, `configuration`, `fold`, `trainer`, `plans`, `device`, `checkpoint_every` (5), `num_workers?`, `pretrained_weights?`, `overwrite`, `allow_concurrent` | `job_id`, status, output folder, log |
-| `training_status` | Progress of one job, or all jobs | `job_id?` | Status, epoch / num_epochs, losses, pseudo-Dice per class, best EMA pseudo-Dice, mean epoch time, ETA, checkpoints, final validation Dice, `progress.png` |
+| `start_training` | Start training one fold **in the background**; returns at once | `dataset`, `configuration`, `fold`, `trainer`, `plans`, `device`, `checkpoint_every` (5), `num_workers?`, `num_epochs?`, `smauglab_config?`, `pretrained_weights?`, `overwrite`, `allow_concurrent` | `job_id`, status, output folder, log |
+| `training_status` | Progress of one job, or all jobs | `job_id?` | Status, epoch / num_epochs, losses, pseudo-Dice per class, best EMA pseudo-Dice, mean epoch time, ETA, checkpoints, final validation Dice, `progress.png`, augmentation workers and `batch_transport` |
 | `stop_training` | Stop a job (checkpoints kept) | `job_id` | Status, checkpoints |
-| `resume_training` | Continue an interrupted or stopped job from its latest checkpoint | `job_id`, `device?`, `num_workers?`, `checkpoint_every?` | As `start_training` |
+| `resume_training` | Continue an interrupted or stopped job from its latest checkpoint | `job_id`, `device?`, `num_workers?`, `checkpoint_every?`, `num_epochs?` | As `start_training` |
 
 ### Background training, and its limit
 
@@ -80,16 +80,88 @@ are nnU-Net results folders in the workspace or zips exported with
 
 ### Shared memory (`/dev/shm`)
 
-nnU-Net's augmentation workers hand batches to the trainer as torch tensors through
-multiprocessing queues, which torch backs with `/dev/shm`. Docker's default is 64 MB
-and the core sets no `--shm-size`. Measured on MSD Hippocampus 3d_fullres (batch 9,
-patch 40×56×40, 12 workers) the peak was 52 MiB, so 64 MB fits only the smallest
-datasets; typical 3D batches need several hundred MB. The job therefore estimates the
-need from the plans and uses fewer workers or, if needed, single-threaded augmentation
-(slower, never fails), reporting the choice as `workers_note`; `num_workers` overrides
-it. Inference uses nnU-Net's sequential predictor, which needs no shared memory. A
-larger `--shm-size` (a stack-label option the core does not have yet) would restore
-nnU-Net's default parallelism.
+torch sends tensors between processes through `/dev/shm`: nnU-Net's augmentation
+workers queue whole batches, and the end-of-training validation hands each case's
+logits to an export pool. Docker's default is 64 MB and the core sets no
+`--shm-size`. MSD Hippocampus 3d_fullres (batch 9, patch 40×56×40, 12 workers)
+peaked at 52 MiB; typical 3D batches need several hundred MB, and one case's logits
+can need more than 64 MB on their own (torch then dies with SIGBUS, not an error).
+
+The job estimates the queues' need from the plans. When it fits, nothing changes;
+otherwise the batches go through pipes instead (pickled by value,
+`tools/_nn/transport.py`) with nnU-Net's default worker count, reported as
+`batch_transport: "pipe"` and `workers_note`. The validation export always uses
+the pipes. The default worker count (nnU-Net's 12) is capped by the container's CPU
+quota, which nnU-Net does not see. `num_workers` overrides it (0 = single-threaded).
+Inference uses no worker processes and needs no shared memory.
+
+Measured in this image under the core's flags with the default 64 MB `/dev/shm`
+(3d_fullres, batch 2, patch 64×224×160, one L40S, second epoch): 126.8 s per epoch
+single-threaded (what 64 MB forced before), 43.3 s with the pipes and 12 workers,
+42.9 s with `--shm-size 16g`, and 42.7 s with no data loading at all (the GPU
+limit). Before, the end-of-training validation also died with SIGBUS under 64 MB as
+soon as one case's logits exceeded it.
+
+### Inference speed
+
+- **The model stays loaded.** `predict` runs in a persistent worker process that
+  keeps the last model (and its CUDA context and cuDNN plans) for
+  `MEDMCP_WORKER_IDLE_SEC` (default 600 s) after a call. Starting or resuming a
+  training stops it, and while a training runs it exits after each call, so it never
+  holds GPU memory a training needs.
+- **Large images stay on the GPU.** nnU-Net 2.8.1 accumulates the sliding window
+  into full-volume GPU arrays and, if they do not fit, redoes the whole image with
+  per-tile CPU arrays, again for every large image. The stack's predictor
+  (`tools/_nn/predictor.py`, after TPTBox's) measures the network's memory once,
+  plans the image against the free VRAM, and splits it into chunks that are
+  accumulated on the GPU (`accumulation: "chunked:<n>"`). An out-of-memory error
+  shrinks the budget for the rest of the worker's life; upstream's CPU path is the
+  last resort.
+- **Export on the GPU.** For models with nnU-Net's default linear resampling of the
+  logits, resampling to the original grid and the argmax run on the GPU, one
+  class at a time (`export_device: "cuda"`). Same coordinate mapping as nnU-Net,
+  in fp32 instead of float64. `MEDMCP_NNUNET_EXPORT=cpu` restores nnU-Net's own
+  export (`gpu` fails instead of falling back).
+
+Measured per case (mean of 8, one fold, one L40S on a shared host;
+`scripts/bench/`, 2026-11-12), against nnU-Net 2.8.1's predictor and export:
+
+| Model, input | VRAM cap | nnU-Net 2.8.1 | this stack |
+|---|---|---|---|
+| ResEnc-L, 26 labels, CT at the model's 0.8 mm (~15 Mvox) | none | 5.4 s | 1.8 s |
+| same, CT at 0.5×0.5×1 mm (export resamples 26 channels) | none | 54.1 s | 11.6 s (10.3 s of it preprocessing, unchanged) |
+| same, 0.8 mm | 2.5 GB | 10.0 s (3 of 8 on CPU arrays) | 3.1 s (3 of 8 in 2 chunks) |
+| same, 0.8 mm | 2 GB | out of memory after 3 cases (12.1 s each) | 4.7 s (4-32 chunks) |
+| small 3D U-Net, 4 labels, mirroring, CT at 0.6×0.6×3 mm | none | 7.0 s | 1.8 s |
+
+With deterministic cuDNN kernels the labels are identical to nnU-Net's when nothing
+is resampled or chunked; GPU export changes at most 3e-8 of the voxels, chunking
+4e-6. nnU-Net differs from itself by 1e-6 between two runs with cuDNN autotuning
+(its default).
+
+The worker saves the start-up on every further call: one case of a small 3D model
+took 9.7-10.9 s in a fresh process (2.1 s of it loading the model, about 5 s
+starting Python, torch and CUDA); with the model already loaded the worker took
+4.2 s for three cases, and 0.4 s for one case of a model without mirroring.
+
+### Domain-generalization augmentation (SmaugLab)
+
+`start_training(..., smauglab_config="paper")` trains with
+[SmaugLab](https://github.com/neuropoly/SmaugLab)'s augmentations, the setup of "One
+Sequence to Segment Them All" (Molinier, Möller et al., MICCAI 2026), for models
+that hold up across MRI contrasts and CT. `"default"` is SmaugLab's packaged
+default; any config shipped with SmaugLab or a path to one's own JSON works too.
+It trains with SmaugLab's trainer `nnUNetTrainerDAExtGPU` (GPU augmentations, 3D
+configurations only), which disables test-time mirroring; combine with
+`num_epochs`, since the trainer has no shorter variants. The job keeps a copy of
+the config, so a resume trains with the same one.
+
+SmaugLab is GPL-3.0. It is the optional extra `medmcp-nnunet[smauglab]`;
+the published image installs it. The stack code reaches it only through nnU-Net's
+trainer lookup (`nnUNet_extTrainer` → `src/medmcp_nnunet/_ext_trainers/`, a GPL
+re-export shim). Without it, `smauglab_config` says how to get it, and models
+trained with it still predict (the trainer only changes augmentation, so nnU-Net's
+base trainer builds the identical network).
 
 ## Skill inventory
 
@@ -109,6 +181,7 @@ Skills are SKILL.md files the agent loads on demand. They are bundled under
 |---|---|---|---|
 | nnU-Net v2 (`nnunetv2` 2.8.1) | every tool | [upstream](https://github.com/MIC-DKFZ/nnUNet), package dependency (in the image) | [Apache-2.0](https://github.com/MIC-DKFZ/nnUNet/blob/master/LICENSE) |
 | PyTorch 2.7.1 (cu128) | training, inference | [upstream](https://github.com/pytorch/pytorch), package dependency | [BSD-3-Clause](https://github.com/pytorch/pytorch/blob/main/LICENSE) |
+| SmaugLab 2.0 (`smauglab`) | `start_training(smauglab_config=...)` | [upstream](https://github.com/neuropoly/SmaugLab), optional extra `[smauglab]` (in the image) | [GPL-3.0](https://github.com/neuropoly/SmaugLab/blob/main/LICENSE) |
 
 No model weights are bundled. Weights a user trains or installs are subject to the
 licence and consent terms of the data they were trained on.
@@ -124,6 +197,10 @@ Results produced with this stack should cite nnU-Net, not this package:
 - When using the residual-encoder presets (`nnUNetPlannerResEnc*`), upstream also
   points to: Isensee F, et al. nnU-Net Revisited: A Call for Rigorous Validation in 3D
   Medical Image Segmentation. [arXiv:2404.09556](https://arxiv.org/abs/2404.09556)
+- **SmaugLab** (when trained with `smauglab_config`) — Molinier N, Möller H,
+  Dagonneau T, Curto-Vilalta A, Graf R, Atad M, Rueckert D, Kirschke JS, Cohen-Adad J.
+  One Sequence to Segment Them All: Efficient Data Augmentation for CT and MRI
+  Cross-Domain 3D Spine Segmentation. *MICCAI 2026*, LNCS 16881.
 
 Full third-party attribution belongs in [`NOTICE`](NOTICE).
 

@@ -21,6 +21,23 @@ research, please cite it (see the "Citation" section of README.md).
     learning-based biomedical image segmentation", Nature Methods 18(2):203-211
     (2021). doi:10.1038/s41592-020-01008-z
 
+  - SmaugLab (start_training with smauglab_config) -- data augmentation for
+    cross-domain (CT/MRI) nnU-Net training; trainer nnUNetTrainerDAExtGPU.
+    GPL-3.0. https://github.com/neuropoly/SmaugLab (PyPI: smauglab 2.0)
+    Optional package extra "smauglab", installed in the published image. The
+    stack reaches it only through nnU-Net's trainer lookup, via the re-export
+    shim src/medmcp_nnunet/_ext_trainers/smauglab_trainers.py, which is
+    GPL-3.0 because it imports SmaugLab; the rest of this package is
+    Apache-2.0 and does not import it.
+    Cite: Molinier, Möller et al., "One Sequence to Segment Them All: Efficient
+    Data Augmentation for CT and MRI Cross-Domain 3D Spine Segmentation",
+    MICCAI 2026, LNCS 16881.
+
+The chunked sliding-window inference (src/medmcp_nnunet/tools/_tiling.py,
+tools/_nn/predictor.py) follows the design of TPTBox's nnU-Net predictor
+(Apache-2.0, https://github.com/Hendrik-code/TPTBox); it is a new
+implementation, not a copy.
+
 This stack bundles no pretrained model weights. Models trained with it, or
 installed into a workspace from a zip, are subject to the license and consent
 terms of the data they were trained on.

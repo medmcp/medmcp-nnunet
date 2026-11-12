@@ -22,3 +22,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - nnU-Net's folders default to `<workspace>/nnunet/{raw,preprocessed,results}`,
   found from the container's workspace mount; `nnunet_dir` overrides per call.
 - Skills `nnunet-inference` and `nnunet-training`.
+- `predict` runs in a persistent worker process that keeps the last model loaded
+  for 10 minutes (`MEDMCP_WORKER_IDLE_SEC`); training jobs stop it first. The result
+  reports `load_sec`, `model_reused`, and per case `accumulation` and
+  `export_device`.
+- Images too large for the GPU are split into chunks accumulated on the GPU,
+  instead of nnU-Net redoing each such image with CPU result arrays; an
+  out-of-memory error shrinks the memory budget for the worker's lifetime.
+- Export resamples the logits and takes the argmax on the GPU for models with
+  nnU-Net's default linear resampling (`MEDMCP_NNUNET_EXPORT=cpu` restores
+  nnU-Net's own export).
+- `start_training(num_epochs=...)` and `resume_training(num_epochs=...)`.
+- `start_training(smauglab_config=...)`: SmaugLab's domain-generalization
+  augmentations (optional extra `[smauglab]`, GPL-3.0, installed in the image).
+
+### Changed
+
+- When `/dev/shm` cannot hold the augmentation queues, batches go through pipes
+  with nnU-Net's default worker count instead of training with fewer or no workers
+  (`batch_transport` in `training_status`). The end-of-training validation always
+  sends logits to its export pool through pipes; through docker's default 64 MB
+  `/dev/shm` a case's logits could kill the job with SIGBUS.
+- The default number of augmentation workers is capped by the container's CPU quota.
+- The final validation predicts with the stack's chunking predictor.
+- Augmentation workers default to nnU-Net's count even under docker's default
+  64 MB `/dev/shm`: 43 s instead of 127 s per epoch on a 3d_fullres benchmark
+  (README).
+- batchgeneratorsv2 0.3.6 -> 0.3.5 in the lock, for every install: SmaugLab caps
+  it below 0.3.6 and uv resolves one lock (nnunetv2 2.8.1 accepts >=0.3.2 and was
+  released before 0.3.6).
