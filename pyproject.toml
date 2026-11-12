@@ -138,10 +138,11 @@ quote-style = "double"
 
 [tool.pyright]
 include = ["src", "tests"]
-# The _run_*.py modules are subprocess entry points around nnU-Net and torch, which
-# ship no stubs and cause spurious reportUnknown* errors throughout -- exclude them
-# rather than annotate every line. Everything the MCP server itself runs is checked.
-exclude = ["src/medmcp_nnunet/tools/_run_*.py"]
+# The _run_*.py modules (subprocess entry points) and the _nn package (code they
+# import) wrap nnU-Net and torch, which ship no stubs and cause spurious
+# reportUnknown* errors throughout -- exclude them rather than annotate every line.
+# Everything the MCP server itself runs is checked.
+exclude = ["src/medmcp_nnunet/tools/_run_*.py", "src/medmcp_nnunet/tools/_nn"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 # SimpleITK and nnU-Net ship no stub packages and none exist on typeshed.
