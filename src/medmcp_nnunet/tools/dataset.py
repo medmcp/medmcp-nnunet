@@ -14,6 +14,10 @@ from medmcp_nnunet.tools._paths import (
     resolve_dirs,
 )
 from medmcp_nnunet.tools._proc import read_tail, run_runner
+from medmcp_nnunet.tools._sysinfo import available_cpus
+
+# nnUNetv2_plan_and_preprocess's per-configuration -np defaults (2.8.1); -npfp is 8.
+_NNUNET_DEFAULT_NP = {"2d": 8, "3d_fullres": 4, "3d_lowres": 8}
 
 JsonDict = dict[str, Any]
 
@@ -294,7 +298,8 @@ def plan_and_preprocess(
             ``"...XL"`` (VRAM targets 8 / 24 / 40 GB; the default targets 8 GB).
         verify_dataset_integrity: Run nnU-Net's dataset checks first (recommended).
         num_processes: Worker processes for preprocessing (default: nnU-Net's, 8 for
-            2d and 4 for 3d). Lower it if the machine runs out of RAM.
+            2d and 4 for 3d, capped by the container's CPUs). Lower it if the
+            machine runs out of RAM.
         gpu_memory_target_gb: Override the planner's VRAM target. Changes patch and
             batch size; only for experts, after a default baseline.
         clean: Recompute the dataset fingerprint (needed after changing the data).
@@ -323,6 +328,13 @@ def plan_and_preprocess(
         args.append("--verify_dataset_integrity")
     if num_processes is not None:
         args += ["-np", str(int(num_processes)), "-npfp", str(int(num_processes))]
+    else:
+        # nnU-Net's defaults, capped by the CPUs the container may use (nnU-Net
+        # does not see a docker --cpus quota and would oversubscribe it).
+        cpus = available_cpus()
+        defaults = [_NNUNET_DEFAULT_NP.get(c, 4) for c in configs]
+        if cpus < max([8, *defaults]):
+            args += ["-np", *(str(min(d, cpus)) for d in defaults), "-npfp", str(min(8, cpus))]
     if gpu_memory_target_gb is not None:
         args += ["-gpu_memory_target", str(float(gpu_memory_target_gb))]
     if clean:

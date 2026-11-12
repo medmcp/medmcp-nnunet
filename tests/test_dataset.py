@@ -204,3 +204,30 @@ def test_case_ids_never_end_in_seg(dirs: NnunetDirs, tmp_path: Path) -> None:
             overwrite=True,
             nnunet_dir=dirs.root,
         )
+
+
+@pytest.mark.parametrize(
+    ("cpus", "expected"),
+    [(64, None), (6, ["6", "4", "-npfp", "6"]), (2, ["2", "2", "-npfp", "2"])],
+)
+def test_plan_default_processes_capped_by_cpus(
+    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch, cpus: int, expected: list[str] | None
+) -> None:
+    """nnU-Net's per-configuration defaults (8 for 2d, 4 for 3d) never exceed the CPU quota."""
+    from medmcp_nnunet.tools import dataset
+
+    make_preprocessed(dirs, configurations=("2d", "3d_fullres"))
+    monkeypatch.setattr(dataset, "available_cpus", lambda: cpus)
+    calls: list[list[str]] = []
+
+    def fake_runner(module: str, request: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls.append(request["argv"])
+        return {}
+
+    with patch("medmcp_nnunet.tools.dataset.run_runner", side_effect=fake_runner):
+        plan_and_preprocess("4", configurations=["2d", "3d_fullres"], nnunet_dir=dirs.root)
+    (argv,) = calls
+    if expected is None:
+        assert "-np" not in argv
+    else:
+        assert argv[argv.index("-np") + 1 :][:4] == expected

@@ -162,6 +162,8 @@ def _launch(
         cmd += ["--num-workers", str(request["num_workers"])]
     if request.get("pretrained_weights"):
         cmd += ["--pretrained-weights", str(request["pretrained_weights"])]
+    if request.get("num_epochs"):
+        cmd += ["--num-epochs", str(request["num_epochs"])]
     # When nnU-Net's folders came from the nnUNet_* environment, the job inherits it.
     env = child_env(dirs.env())
     with (jdir / _jobs.LOG_FILE).open("ab") as log:
@@ -277,6 +279,7 @@ def start_training(
     device: Device = "auto",
     checkpoint_every: int = 5,
     num_workers: int | None = None,
+    num_epochs: int | None = None,
     pretrained_weights: Path | None = None,
     overwrite: bool = False,
     allow_concurrent: bool = False,
@@ -307,8 +310,12 @@ def start_training(
         device: ``"auto"`` (cuda > mps > cpu), or force ``"cuda"`` / ``"mps"`` / ``"cpu"``.
         checkpoint_every: Write ``checkpoint_latest.pth`` every N epochs (nnU-Net's
             own default is 50), bounding the work lost when the session ends.
-        num_workers: Data-augmentation worker processes. Default: chosen to fit the
-            container's /dev/shm (see README); 0 = single-threaded.
+        num_workers: Data-augmentation worker processes. Default: nnU-Net's (12),
+            capped by the container's CPUs; when their batches do not fit the
+            container's /dev/shm they go through pipes instead (see README).
+            0 = single-threaded.
+        num_epochs: Train this many epochs instead of the trainer's own count
+            (``nnUNetTrainer``: 1000). Each epoch is 250 iterations.
         pretrained_weights: Optional nnU-Net checkpoint to fine-tune from.
         overwrite: Start from scratch even if this fold already has checkpoints
             (they are overwritten). Without it, an existing fold is refused.
@@ -333,6 +340,7 @@ def start_training(
         raise ValueError(f"fold must be 0-4 or 'all', got {fold!r}")
     if pretrained_weights is not None and not Path(pretrained_weights).is_file():
         raise FileNotFoundError(f"pretrained_weights not found: {pretrained_weights}")
+    _check_epochs(num_epochs)
     out = _fold_folder(dirs, name, trainer, plans, configuration, fold)
     existing = _jobs.checkpoints(out)
     if existing and not overwrite:
@@ -349,9 +357,15 @@ def start_training(
         "device": device,
         "checkpoint_every": max(1, int(checkpoint_every)),
         "num_workers": num_workers,
+        "num_epochs": num_epochs,
         "pretrained_weights": str(pretrained_weights) if pretrained_weights else None,
     }
     return _start(dirs, request, continue_training=False, allow_concurrent=allow_concurrent)
+
+
+def _check_epochs(num_epochs: int | None) -> None:
+    if num_epochs is not None and not 1 <= num_epochs <= 10000:
+        raise ValueError(f"num_epochs must be between 1 and 10000, got {num_epochs}")
 
 
 def resume_training(
@@ -359,6 +373,7 @@ def resume_training(
     device: Device | None = None,
     num_workers: int | None = None,
     checkpoint_every: int | None = None,
+    num_epochs: int | None = None,
     allow_concurrent: bool = False,
     nnunet_dir: Path | None = None,
 ) -> StartTrainingResult:
@@ -375,6 +390,8 @@ def resume_training(
         device: Override the device (default: what the job used before).
         num_workers: Override the number of augmentation workers.
         checkpoint_every: Override the checkpoint interval (epochs).
+        num_epochs: Override the total epoch count, e.g. to extend a finished run
+            (the learning-rate schedule is recomputed for the new total).
         allow_concurrent: Allow resuming while another training job is running.
         nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
 
@@ -402,6 +419,9 @@ def resume_training(
         request["num_workers"] = num_workers
     if checkpoint_every is not None:
         request["checkpoint_every"] = max(1, int(checkpoint_every))
+    _check_epochs(num_epochs)
+    if num_epochs is not None:
+        request["num_epochs"] = num_epochs
     request["pretrained_weights"] = None  # nnU-Net refuses --c together with weights
     return _start(dirs, request, continue_training=True, allow_concurrent=allow_concurrent)
 
@@ -470,6 +490,7 @@ def _job_summary(dirs: NnunetDirs, state: JsonDict, *, detailed: bool) -> JsonDi
                 "device": state.get("device"),
                 "num_workers": state.get("num_workers"),
                 "workers_note": state.get("workers_note"),
+                "batch_transport": state.get("batch_transport"),
                 "attempts": len(state.get("attempts", [])),
                 "progress_png": str(out / "progress.png")
                 if (out / "progress.png").is_file()

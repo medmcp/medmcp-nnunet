@@ -8,31 +8,41 @@ two additions nnU-Net's CLI does not offer:
   improves), so a job interrupted at epoch 49 would resume from epoch 0 or from an
   older "best". Resuming is the normal case here -- the stack container dies with
   the chat session -- so checkpoints are written more often.
-- The number of data-augmentation workers is chosen against the size of
-  ``/dev/shm``: the workers hand batches to the trainer as torch tensors through a
-  multiprocessing queue, which torch backs with shared memory, and docker's
-  default ``/dev/shm`` is 64 MB.
+- Batches from the data-augmentation workers travel through ``/dev/shm`` (torch
+  backs multiprocessing queues with shared memory), and docker's default is 64 MB.
+  When the queues of nnU-Net's default worker count do not fit, the batches go
+  through pipes instead (:mod:`medmcp_nnunet.tools._nn.transport`) rather than
+  training with fewer or no workers. The default worker count is capped by the
+  container's CPU quota, which nnU-Net does not see.
+- The final validation predicts with
+  :class:`~medmcp_nnunet.tools._nn.predictor.FastPredictor` (large cases are chunked
+  on the GPU instead of accumulated on the CPU) and hands the logits to nnU-Net's
+  export pool through pipes, not ``/dev/shm``, which full-size logits overflow.
+- ``num_epochs`` overrides the trainer's epoch count (SmaugLab's trainer, for one,
+  has no ``_100epochs``-style variants).
 
 Excluded from pyright: nnU-Net and torch ship no type stubs.
 """
 
+import importlib
 import json
+import multiprocessing
 import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from medmcp_nnunet.tools._sysinfo import available_cpus, shm_bytes
+
 JsonDict = dict[str, Any]
 
 
-def shm_bytes() -> int | None:
-    """Total size of /dev/shm in bytes, or None if it cannot be read."""
-    try:
-        st = os.statvfs("/dev/shm")
-    except OSError:
-        return None
-    return st.f_blocks * st.f_frsize
+def _shm_need(n: int, batch_bytes: int) -> int:
+    """/dev/shm bytes the batch queues of ``n`` workers hold (see choose_num_workers)."""
+    if n == 0:
+        return 0
+    return (max(6, n // 2) + max(3, n // 4) + 2) * batch_bytes
 
 
 def choose_num_workers(batch_bytes: int, default_workers: int, shm: int | None) -> tuple[int, str]:
@@ -50,10 +60,7 @@ def choose_num_workers(batch_bytes: int, default_workers: int, shm: int | None) 
         return default_workers, "could not read /dev/shm size; using nnU-Net's default"
 
     def need(n: int) -> int:
-        if n == 0:
-            return 0
-        items = max(6, n // 2) + max(3, n // 4) + 2
-        return items * batch_bytes
+        return _shm_need(n, batch_bytes)
 
     budget = int(shm * 0.9)
     for n in range(default_workers, 0, -1):
@@ -70,12 +77,38 @@ def choose_num_workers(batch_bytes: int, default_workers: int, shm: int | None) 
     )
 
 
+def choose_batch_transport(
+    batch_bytes: int, workers: int, shm: int | None, start_method: str
+) -> tuple[int, str, str]:
+    """Workers and transport for the augmentation batches: ``(n, transport, note)``.
+
+    ``"shm"`` (torch's shared memory) when the batch queues of ``workers`` fit in
+    90 % of /dev/shm; otherwise ``"pipe"`` with all ``workers``, which needs the
+    workers forked from this process (they inherit the pipe reducer). Only without
+    fork does it fall back to fewer workers (:func:`choose_num_workers`).
+    """
+    if workers == 0:
+        return 0, "none", "single-threaded augmentation"
+    if shm is None or _shm_need(workers, batch_bytes) <= int(shm * 0.9):
+        n, note = choose_num_workers(batch_bytes, workers, shm)
+        return n, "shm", note
+    if start_method == "fork":
+        note = (
+            f"{workers} augmentation workers; batches go through pipes because /dev/shm "
+            f"({shm / 2**20:.0f} MiB) cannot hold their queues (~"
+            f"{_shm_need(workers, batch_bytes) / 2**20:.0f} MiB)"
+        )
+        return workers, "pipe", note
+    n, note = choose_num_workers(batch_bytes, workers, shm)
+    return n, "shm", note
+
+
 def run(request: JsonDict, update_state: Callable[[JsonDict], None]) -> JsonDict:
     """Run (or continue) one nnU-Net training + final validation.
 
     ``request`` keys: dataset_name, configuration, fold, trainer, plans, device,
     continue_training, checkpoint_every, num_workers (None = auto),
-    pretrained_weights (None or path), npz.
+    pretrained_weights (None or path), npz, num_epochs (None = the trainer's).
     ``update_state`` merges keys into the job's state.json.
     """
     import numpy as np
@@ -109,6 +142,10 @@ def run(request: JsonDict, update_state: Callable[[JsonDict], None]) -> JsonDict
         cont,
         device=device,
     )
+    # Before initialize() (via maybe_load_checkpoint or run_training): the LR
+    # schedule is built from num_epochs there.
+    if request.get("num_epochs"):
+        trainer.num_epochs = int(request["num_epochs"])
     every = request.get("checkpoint_every")
     if every:
         trainer.save_every = int(every)
@@ -124,11 +161,19 @@ def run(request: JsonDict, update_state: Callable[[JsonDict], None]) -> JsonDict
     batch_bytes = int(cm.batch_size * voxels * (4 * n_channels + 2))
     if request.get("num_workers") is None:
         os.environ.pop("nnUNet_n_proc_DA", None)
-        default_workers = get_allowed_n_proc_DA()
-        n_workers, note = choose_num_workers(batch_bytes, default_workers, shm_bytes())
+        workers = min(get_allowed_n_proc_DA(), max(1, available_cpus() - 1))
+        explicit = ""
     else:
-        n_workers = int(request["num_workers"])
-        note = f"{n_workers} augmentation workers (set explicitly)"
+        workers = int(request["num_workers"])
+        explicit = " (set explicitly)"
+    n_workers, batch_transport, note = choose_batch_transport(
+        batch_bytes, workers, shm_bytes(), multiprocessing.get_start_method()
+    )
+    note += explicit
+    if batch_transport == "pipe":
+        from medmcp_nnunet.tools._nn import transport
+
+        transport.install()
     os.environ["nnUNet_n_proc_DA"] = str(n_workers)
     print(f"[medmcp-nnunet] {note}", flush=True)
 
@@ -147,6 +192,7 @@ def run(request: JsonDict, update_state: Callable[[JsonDict], None]) -> JsonDict
             "checkpoint_every": int(trainer.save_every),
             "num_workers": n_workers,
             "workers_note": note,
+            "batch_transport": batch_transport,
             "batch_size": int(cm.batch_size),
             "patch_size": [int(x) for x in cm.patch_size],
             "shm_bytes": shm_bytes(),
@@ -155,6 +201,14 @@ def run(request: JsonDict, update_state: Callable[[JsonDict], None]) -> JsonDict
     if trainer.current_epoch < trainer.num_epochs:
         trainer.run_training()
     update_state({"status": "validating"})
+    from medmcp_nnunet.tools._nn import transport
+    from medmcp_nnunet.tools._nn.predictor import FastPredictor
+
+    # perform_actual_validation looks the predictor class up in its module at call
+    # time; the export pool it feeds pickles each case's logits in this process.
+    trainer_module = importlib.import_module("nnunetv2.training.nnUNetTrainer.nnUNetTrainer")
+    trainer_module.nnUNetPredictor = FastPredictor
+    transport.install()
     trainer.perform_actual_validation(bool(request.get("npz", False)))
 
     summary_path = Path(trainer.output_folder) / "validation" / "summary.json"

@@ -54,7 +54,7 @@ def test_job_success_writes_done_state(dirs: NnunetDirs, monkeypatch: pytest.Mon
         return {"validation_dice": 0.7}
 
     monkeypatch.setattr(_run_train, "run", fake_run)
-    assert job.train(_args(dirs, "--continue", "--checkpoint-every", "3")) == 0
+    assert job.train(_args(dirs, "--continue", "--checkpoint-every", "3", "--num-epochs", "9")) == 0
     jid = "Dataset004_Hippocampus__2d__fold0__nnUNetTrainer__nnUNetPlans"
     state = _jobs.read_state(dirs.jobs / jid)
     assert state is not None
@@ -62,6 +62,7 @@ def test_job_success_writes_done_state(dirs: NnunetDirs, monkeypatch: pytest.Mon
     assert state["validation_dice"] == 0.7
     assert state["request"]["continue_training"] is True
     assert state["request"]["checkpoint_every"] == 3
+    assert state["request"]["num_epochs"] == 9
     assert len(state["attempts"]) == 1
     assert seen["env"]["nnUNet_results"] == str(dirs.results)
     assert seen["env"]["nnUNet_compile"] == "f"

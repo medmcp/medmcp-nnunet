@@ -11,7 +11,7 @@ import pytest
 
 from medmcp_nnunet.tools import _jobs, training
 from medmcp_nnunet.tools._paths import NnunetDirs
-from medmcp_nnunet.tools._run_train import choose_num_workers
+from medmcp_nnunet.tools._run_train import choose_batch_transport, choose_num_workers
 from tests.conftest import make_model, make_preprocessed
 
 JOB = "Dataset004_Hippocampus__3d_fullres__fold0__nnUNetTrainer_5epochs__nnUNetPlans"
@@ -195,10 +195,11 @@ def test_status_reports_interrupted_and_resume(
     listing = training.training_status(nnunet_dir=dirs.root)
     assert [j["status"] for j in listing["jobs"]] == ["interrupted"]
 
-    r = training.resume_training(JOB, num_workers=2, nnunet_dir=dirs.root)
+    r = training.resume_training(JOB, num_workers=2, num_epochs=50, nnunet_dir=dirs.root)
     (p,) = fake_popen.instances
     assert "--continue" in p.cmd
     assert p.cmd[p.cmd.index("--num-workers") + 1] == "2"
+    assert p.cmd[p.cmd.index("--num-epochs") + 1] == "50"
     assert "--pretrained-weights" not in p.cmd  # nnU-Net refuses --c with weights
     assert r["continue_training"] is True
 
@@ -295,3 +296,31 @@ def test_choose_num_workers(batch_mib: int, shm_mib: int, expected: int) -> None
     n, note = choose_num_workers(batch_mib * 2**20, 12, shm_mib * 2**20)
     assert n == expected
     assert ("single-threaded" in note) == (expected == 0)
+
+
+@pytest.mark.parametrize(
+    ("shm_mib", "start", "expected"),
+    [
+        (16384, "fork", (12, "shm")),  # the queues fit: torch's shared memory
+        (64, "fork", (12, "pipe")),  # docker default: all workers, batches via pipes
+        (64, "spawn", (0, "shm")),  # no fork, no inherited reducer: shrink as before
+        (None, "fork", (12, "shm")),  # unknown size: nnU-Net's default
+    ],
+)
+def test_choose_batch_transport(shm_mib: int | None, start: str, expected: tuple[int, str]) -> None:
+    """Too little /dev/shm means pipes, not fewer workers, when workers are forked."""
+    shm = None if shm_mib is None else shm_mib * 2**20
+    n, transport, note = choose_batch_transport(25 * 2**20, 12, shm, start)
+    assert (n, transport) == expected
+    assert ("pipes" in note) == (transport == "pipe")
+    assert choose_batch_transport(25 * 2**20, 0, shm, start)[:2] == (0, "none")
+
+
+def test_num_epochs_is_passed_and_replayed(dirs: NnunetDirs, fake_popen: type[FakePopen]) -> None:
+    """num_epochs reaches the job; resume keeps it unless overridden."""
+    make_preprocessed(dirs)
+    _start(dirs, num_epochs=7)
+    first = fake_popen.instances[-1].cmd
+    assert first[first.index("--num-epochs") + 1] == "7"
+    with pytest.raises(ValueError, match="num_epochs"):
+        _start(dirs, num_epochs=0, overwrite=True)
