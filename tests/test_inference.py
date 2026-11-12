@@ -1,4 +1,4 @@
-"""Tests for predict (the inference runner is mocked)."""
+"""Tests for predict (the inference worker is mocked)."""
 
 from pathlib import Path
 from typing import Any
@@ -10,12 +10,12 @@ from medmcp_nnunet.tools._paths import NnunetDirs
 from medmcp_nnunet.tools.inference import predict
 from tests.conftest import make_model
 
-_RUNNER = "medmcp_nnunet.tools.inference.run_runner"
+_RUNNER = "medmcp_nnunet.tools._worker.predict_worker.call"
 
 
 def _fake_runner(calls: list[dict[str, Any]]):
-    def fake(module: str, request: dict[str, Any], **kw: Any) -> dict[str, Any]:
-        calls.append(request)
+    def fake(request: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        calls.append({**request, "_kw": kw})
         outs: list[str] = []
         for o in request["outputs"]:
             Path(o + ".nii.gz").write_bytes(b"x")
@@ -89,3 +89,30 @@ def test_predict_refuses_cascade(dirs: NnunetDirs, tmp_path: Path) -> None:
     (img,) = _inputs(tmp_path, ["a.nii.gz"])
     with pytest.raises(ValueError, match="Cascade"):
         predict([img], model_dir=mdir)
+
+
+def test_predict_worker_exits_after_call_while_training(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """With a training job running, the worker is told not to keep the GPU."""
+    import os
+    import socket
+    import time
+
+    from medmcp_nnunet.tools import _jobs
+
+    mdir = make_model(dirs)
+    (img,) = _inputs(tmp_path, ["a.nii.gz"])
+    calls: list[dict[str, Any]] = []
+    with patch(_RUNNER, side_effect=_fake_runner(calls)):
+        predict([img], model_dir=mdir, output_dir=tmp_path / "o", nnunet_dir=dirs.root)
+        _jobs.write_state(
+            _jobs.job_dir(dirs, "somejob"),
+            {
+                "job_id": "somejob",
+                "status": "running",
+                "pid": os.getpid(),
+                "hostname": socket.gethostname(),
+                "heartbeat_at": time.time(),
+            },
+        )
+        predict([img], model_dir=mdir, output_dir=tmp_path / "o", nnunet_dir=dirs.root)
+    assert [c["_kw"]["one_shot"] for c in calls] == [False, True]

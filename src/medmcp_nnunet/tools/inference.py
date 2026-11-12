@@ -3,8 +3,8 @@
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from medmcp_nnunet.tools import _jobs, _worker
 from medmcp_nnunet.tools._paths import image_stem, resolve_dirs
-from medmcp_nnunet.tools._proc import run_runner
 from medmcp_nnunet.tools.models import describe_model, resolve_model_dir
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
@@ -25,6 +25,10 @@ class PredictResult(TypedDict):
     labels: dict[str, Any]
     device: str
     predict_sec: float
+    load_sec: float
+    model_reused: bool
+    accumulation: list[str]
+    export_device: list[str]
     _render: str
 
 
@@ -52,6 +56,11 @@ def predict(
     ``<output_dir>/<first-channel stem>_<Dataset>_seg<ending>`` with the model's file
     format, in the input's geometry. With several folds the softmax outputs are
     averaged (ensemble).
+
+    The model stays loaded in a background worker for 10 minutes after a call, so
+    further calls with the same model skip loading it (``model_reused``). Images too
+    large for the GPU are split into chunks there instead of being predicted on the
+    CPU (``accumulation``).
 
     Args:
         images: One entry per case: the list of its channel files, e.g.
@@ -129,8 +138,10 @@ def predict(
     if len(set(outputs)) != len(outputs):
         raise ValueError("Two cases share a first-channel file name; give them distinct names.")
 
-    result = run_runner(
-        "medmcp_nnunet.tools._run_predict",
+    # While a training job runs, let the worker exit after this call so it does not
+    # keep GPU memory the training needs.
+    training_active = dirs is not None and bool(_jobs.active_jobs(dirs))
+    result = _worker.predict_worker.call(
         {
             "model_dir": str(mdir),
             "folds": use_folds,
@@ -143,16 +154,23 @@ def predict(
             "save_probabilities": save_probabilities,
         },
         env=dirs.env() if dirs is not None else None,
+        one_shot=training_active,
     )
     written: list[str] = list(result.get("outputs", []))
     if len(written) != len(cases):
         raise RuntimeError(f"nnU-Net wrote {len(written)} of {len(cases)} segmentations")
     resolved_device = str(result.get("device", device))
+    accumulation = [str(a) for a in result.get("accumulation", [])]
     cpu_note = (
         "\nInference ran on CPU, which is much slower than on a GPU; say so."
         if resolved_device == "cpu"
         else ""
     )
+    if any(a == "cpu" for a in accumulation):
+        cpu_note += (
+            "\nSome images did not fit on the GPU even in chunks and were accumulated on "
+            "the CPU (slow); say so."
+        )
     return {
         "outputs": written,
         "inputs": cases,
@@ -165,6 +183,10 @@ def predict(
         "labels": dict(info["labels"]),
         "device": resolved_device,
         "predict_sec": float(result.get("predict_sec", 0.0)),
+        "load_sec": float(result.get("load_sec", 0.0)),
+        "model_reused": bool(result.get("model_reused", False)),
+        "accumulation": accumulation,
+        "export_device": [str(e) for e in result.get("export_device", [])],
         "_render": (
             "DISPLAY RULES:\nReport each output path, the model (dataset, configuration, "
             "folds, checkpoint), the device and predict_sec. Show the label legend "

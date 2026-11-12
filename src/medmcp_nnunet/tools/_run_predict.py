@@ -1,93 +1,153 @@
 """nnU-Net inference in a child process (child side of the predict tool).
 
-Uses ``nnUNetPredictor.predict_from_files_sequential``, the variant without
-worker processes: the multiprocessing variant ships every preprocessed volume to
-the GPU process as a torch tensor in shared memory, and a single 3D volume can
-exceed docker's default 64 MB ``/dev/shm``. Sequential inference costs a little
-throughput on large batches and never depends on the shm size.
+Runs as the persistent predict worker (``--serve``, see
+:mod:`medmcp_nnunet.tools._worker`), which keeps the last model loaded between
+calls, or one-shot like every other runner.
+
+Per case, in this process and without worker pools: nnU-Net's preprocessor, then
+:class:`~medmcp_nnunet.tools._nn.predictor.FastPredictor` (logits stay on the GPU
+when they fit, large images are chunked instead of falling back to the CPU), then
+:func:`~medmcp_nnunet.tools._nn.export.export_case` (resampling and argmax on the
+GPU where the model's resampling allows it). nnU-Net's multiprocessing variant is
+avoided because it ships every preprocessed volume through ``/dev/shm``, which is
+64 MB under docker by default.
 
 Excluded from pyright: nnU-Net and torch ship no type stubs.
 """
 
-import shutil
-import tempfile
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from medmcp_nnunet.tools._proc import runner_main
+from medmcp_nnunet.tools._proc import runner_main, serve_main
 
 JsonDict = dict[str, Any]
 
+# The loaded predictor, kept between requests in the persistent worker.
+_CACHE: dict[str, Any] = {"key": None, "predictor": None}
+
+
+def _device(name: str):
+    import torch
+
+    if name == "auto":
+        if torch.cuda.is_available():
+            name = "cuda"
+        elif torch.backends.mps.is_available():
+            name = "mps"
+        else:
+            name = "cpu"
+    if name == "cpu":
+        torch.set_num_threads(max(1, os.cpu_count() or 1))
+    return name
+
+
+def _checkpoint_files(req: JsonDict) -> list[Path]:
+    mdir = Path(req["model_dir"])
+    folds = req["folds"]
+    if folds is None:
+        return sorted(mdir.glob(f"fold_*/{req['checkpoint']}"))
+    return [mdir / f"fold_{f}" / req["checkpoint"] for f in folds]
+
+
+def _predictor(req: JsonDict, device: str):
+    """The cached predictor for this model, or a freshly loaded one."""
+    import gc
+
+    import torch
+
+    from medmcp_nnunet.tools._nn.predictor import FastPredictor
+
+    stats = tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in _checkpoint_files(req))
+    key = (req["model_dir"], tuple(req["folds"] or ()), req["checkpoint"], device, stats)
+    pred = _CACHE["predictor"]
+    reused = _CACHE["key"] == key
+    if not reused:
+        _CACHE.update(key=None, predictor=None)
+        del pred
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        pred = FastPredictor(
+            tile_step_size=float(req["tile_step_size"]),
+            use_gaussian=True,
+            use_mirroring=bool(req["use_mirroring"]),
+            perform_everything_on_device=device == "cuda",
+            device=torch.device(device),
+            verbose=False,
+            verbose_preprocessing=False,
+            allow_tqdm=False,
+        )
+        folds = req["folds"]
+        pred.initialize_from_trained_model_folder(
+            req["model_dir"],
+            use_folds=None if folds is None else tuple(f if f == "all" else int(f) for f in folds),
+            checkpoint_name=req["checkpoint"],
+        )
+        _CACHE.update(key=key, predictor=pred)
+    pred.tile_step_size = float(req["tile_step_size"])
+    pred.use_mirroring = bool(req["use_mirroring"])
+    return pred, reused
+
 
 def _predict(req: JsonDict) -> JsonDict:
+    # Chunk regions change shape from image to image; expandable segments keep the
+    # caching allocator from fragmenting over them. Read at CUDA initialization.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
-    from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    device = req["device"]
-    if device == "auto":
-        if torch.cuda.is_available():
-            device = "cuda"
-        elif torch.backends.mps.is_available():
-            device = "mps"
-        else:
-            device = "cpu"
-    if device == "cpu":
-        import os
+    from medmcp_nnunet.tools._nn.export import export_case
 
-        torch.set_num_threads(max(1, os.cpu_count() or 1))
-
+    device = _device(req["device"])
     t0 = time.monotonic()
-    predictor = nnUNetPredictor(
-        tile_step_size=float(req["tile_step_size"]),
-        use_gaussian=True,
-        use_mirroring=bool(req["use_mirroring"]),
-        perform_everything_on_device=device == "cuda",
-        device=torch.device(device),
-        verbose=False,
-        verbose_preprocessing=False,
-        allow_tqdm=False,
-    )
-    folds = req["folds"]
-    predictor.initialize_from_trained_model_folder(
-        req["model_dir"],
-        use_folds=None if folds is None else tuple(f if f == "all" else int(f) for f in folds),
-        checkpoint_name=req["checkpoint"],
-    )
+    pred, reused = _predictor(req, device)
     loaded = time.monotonic()
-    # nnU-Net also drops dataset.json, plans.json and its call arguments into the
-    # output folder. Predict into a staging folder and move only the results out, so
-    # the user's folder receives just the segmentations.
-    ending = predictor.dataset_json["file_ending"]
-    finals = [Path(o) for o in req["outputs"]]  # truncated: no file ending
-    staging = Path(tempfile.mkdtemp(prefix=".nnunet_predict_", dir=finals[0].parent))
+    ending = pred.dataset_json["file_ending"]
+    pre = pred.configuration_manager.preprocessor_class(verbose=False)
+    written, plans, exports = [], [], []
     try:
-        staged = [str(staging / f"case{i:05d}") for i in range(len(finals))]
-        predictor.predict_from_files_sequential(
-            req["cases"],
-            staged,
-            save_probabilities=bool(req["save_probabilities"]),
-            overwrite=True,
-            folder_with_segs_from_prev_stage=req.get("prev_stage_dir"),
-        )
-        written = []
-        for src, dst in zip(staged, finals, strict=True):
+        for files, final in zip(req["cases"], req["outputs"], strict=True):
+            data, _, props = pre.run_case(
+                files, None, pred.plans_manager, pred.configuration_manager, pred.dataset_json
+            )
+            logits = pred.predict_logits_from_preprocessed_data(torch.from_numpy(data))
+            del data
+            # Write under a hidden name and rename, so an interrupted call never
+            # leaves a truncated segmentation under the final name.
+            final_p = Path(final)
+            partial = str(final_p.with_name(".partial_" + final_p.name))
+            info = export_case(
+                pred, logits, props, partial, save_probabilities=bool(req["save_probabilities"])
+            )
+            del logits
             for ext in (ending, ".npz", ".pkl"):
-                if Path(src + ext).is_file():
-                    shutil.move(src + ext, str(dst) + ext)
-                    if ext == ending:
-                        written.append(str(dst) + ext)
+                if Path(partial + ext).is_file():
+                    os.replace(partial + ext, final + ext)
+            written.append(final + ending)
+            plans.append(pred.last_plan)
+            exports.append(info["export_device"])
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if device == "cuda":
+            torch.cuda.empty_cache()
     return {
         "outputs": written,
         "file_ending": ending,
         "device": device,
-        "num_folds": len(predictor.list_of_parameters),
+        "num_folds": len(pred.list_of_parameters),
+        "model_reused": reused,
+        # Per case: "gpu", "chunked:<n>" or "cpu" (where the logits were accumulated),
+        # and where resampling + argmax ran.
+        "accumulation": plans,
+        "export_device": exports,
         "load_sec": round(loaded - t0, 2),
         "predict_sec": round(time.monotonic() - loaded, 2),
     }
 
 
 if __name__ == "__main__":
-    runner_main(_predict)
+    if sys.argv[1:2] == ["--serve"]:
+        serve_main(_predict)
+    else:
+        runner_main(_predict)

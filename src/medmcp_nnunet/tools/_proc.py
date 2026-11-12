@@ -8,12 +8,16 @@ the result comes back as a JSON file, and the child's stdout/stderr go to a log
 file or a pipe -- never to the server's stdout. This also keeps start-up fast (the
 server never imports torch) and confines a crash or OOM to one call.
 
-The child side lives in :func:`runner_main`, shared by every runner module.
+The child side lives in :func:`runner_main`, shared by every runner module. A runner
+that is expensive to start (``predict``: torch, CUDA, the model) can also run as a
+persistent worker through :func:`serve_main`; the parent side of that is
+:mod:`medmcp_nnunet.tools._worker`.
 """
 
 import contextlib
 import json
 import os
+import select
 import sys
 import tempfile
 import traceback
@@ -167,3 +171,50 @@ def runner_main(fn: Callable[[JsonDict], JsonDict]) -> None:
     # os._exit: skip interpreter teardown, where nnU-Net's leftover worker pools
     # and CUDA contexts occasionally hang a child that has already finished.
     os._exit(code)
+
+
+IDLE_ENV = "MEDMCP_WORKER_IDLE_SEC"
+DEFAULT_IDLE_SEC = 600.0
+
+
+def serve_main(fn: Callable[[JsonDict], JsonDict]) -> None:
+    """Persistent-worker entry point: ``python -m <runner> --serve <response fd>``.
+
+    Reads one JSON line ``{"request": ..., "one_shot": bool}`` at a time from stdin,
+    answers ``{"ack": true}`` as soon as it has it, then ``{"ok": true, ...}`` or
+    ``{"ok": false, "error": ...}`` on the response fd (stdout, like in
+    :func:`runner_main`, goes to stderr, i.e. the worker's log). Exits on EOF, after
+    a ``one_shot`` request, or after ``MEDMCP_WORKER_IDLE_SEC`` (default 600) without
+    a request, which frees whatever the worker holds (GPU memory).
+
+    One request is in flight at a time (the parent waits for the answer), so a
+    line-buffered stdin cannot hold a second request that ``select`` would miss.
+    """
+    resp = os.fdopen(int(sys.argv[2]), "w", buffering=1)
+    sys.stdout.flush()
+    os.dup2(2, 1)
+    idle = float(os.environ.get(IDLE_ENV, DEFAULT_IDLE_SEC))
+    stdin = sys.stdin.buffer
+    while True:
+        ready, _, _ = select.select([stdin], [], [], idle)
+        if not ready:
+            break
+        line = stdin.readline()
+        if not line:
+            break
+        msg = cast("JsonDict", json.loads(line))
+        resp.write('{"ack": true}\n')
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                result = fn(cast("JsonDict", msg["request"]))
+            payload: JsonDict = {"ok": True, **result}
+        except Exception as exc:
+            traceback.print_exc()
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        sys.stderr.flush()
+        resp.write(json.dumps(payload) + "\n")
+        if msg.get("one_shot"):
+            break
+    resp.close()
+    sys.stderr.flush()
+    os._exit(0)
