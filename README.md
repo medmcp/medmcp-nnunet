@@ -24,7 +24,7 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 |---|---|---|---|
 | `list_models` | Trained models and datasets in the workspace | `dataset?` | Per model: dataset, trainer, plans, configuration, input channels, labels, folds with checkpoints and validation Dice; per dataset: preprocessed configurations |
 | `predict` | Segment cases with a trained model (fold ensemble) | `images: list[list[path]]` (channels per case, in the model's order), `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_<Dataset>_seg<ending>` per case, label legend, device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
-| `install_model` | Load an existing nnU-Net v2 model from elsewhere: export zip, zipped/tarred or plain results folder, single model folder | `model_path`, `overwrite`, `dataset_name?` | Installed models (as `list_models`): input channels in order, spacing, labels, licence, notes |
+| `install_model` | Load an existing nnU-Net v2 model from elsewhere: export zip, zipped/tarred or plain results folder, single model folder. Inspects first; installs only with `i_trust_this_source=true` after the user confirmed the source | `model_path`, `i_trust_this_source`, `overwrite`, `dataset_name?` | Installed models (as `list_models`): input channels in order, spacing, labels, licence, notes |
 | `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path and size |
 | `create_dataset` | Validate image/label files and assemble `DatasetXXX_Name` (imagesTr / labelsTr / dataset.json) | `dataset_id`, `dataset_name`, `images: list[list[path]]`, `labels`, `channel_names`, `label_names`, `case_ids?`, `copy_mode`, `overwrite` | Dataset folder, case count, median shape/spacing, voxels per label, errors / warnings |
 | `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) | `dataset`, `configurations` (default `2d`, `3d_fullres`), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?`, `gpu_memory_target_gb?`, `clean` | Plans identifier, per configuration patch/batch size, spacing, network; elapsed time; log |
@@ -168,10 +168,42 @@ label legend, the licence and description if `dataset.json` states them, and not
 case, repeats which file was used as which channel, and warns when file names
 contradict the order; it cannot recognise a wrong sequence from the image itself.
 
+#### A model file can run code: inspect first, install on the user's yes
+
 nnU-Net checkpoints are Python pickles and nnU-Net loads them with
-`weights_only=False`: **loading a model runs whatever code its checkpoint contains**,
-inside the stack container (no network, no capabilities, but the workspace is
-mounted read-write). Only models from a trusted source belong in the workspace.
+`torch.load(..., weights_only=False)`: **loading a model runs whatever code its
+checkpoint contains**, inside the stack container (no network, no capabilities, but
+the workspace is mounted read-write). `weights_only=True` is not a way out: nnU-Net
+checkpoints hold more than tensors (the trainer's init arguments, plans, numpy
+objects), so nnU-Net cannot load its own checkpoints that way, and this stack does
+not pretend to make a foreign checkpoint safe. What it does instead is make sure the
+user decides, knowing the risk:
+
+1. `install_model(model_path)` **only inspects**. For an archive it unpacks the JSON
+   files and nothing else — no checkpoint byte leaves the archive, nothing is
+   unpickled — and returns what the file holds (`inspected`: dataset, channels,
+   labels, folds, licence), where it came from as far as known (`source_info`: the
+   path, a `SOURCE.json` next to or inside it with URL/DOI/licence if there is
+   one, and the path of a `SOURCE.md` note next to it) and the warning: *"This model file can contain program code that runs on
+   this computer when the model is loaded. Only use models from a source you trust
+   (the authors' official Zenodo record, your own lab)."* Nothing is installed.
+2. After the user said yes, `install_model(model_path, i_trust_this_source=true)`
+   installs the model and writes `medmcp_model_source.json` into its folder
+   (`trusted_by_user: true`, when, from which file, and the `SOURCE.json` fields).
+   A file of that name inside the archive is overwritten, never believed.
+3. `predict` refuses, before anything is loaded, a model that was neither trained in
+   this workspace (a training job's record under `<nnunet_dir>/jobs`) nor installed
+   with that confirmation — also one copied into `results/` by hand or installed by
+   an earlier version. Confirming it is the same call with the model folder as
+   `model_path`. `list_models` shows each model's `source`.
+
+The assistant is instructed to show the warning and ask, and never to pass
+`i_trust_this_source=true` on its own. That instruction is addressed to a language
+model; the control that does not depend on it is the approval dialog, which shows
+the call and its arguments before it runs. Limits: the confirmation is a record in
+the model folder, so someone who copies a folder with a forged record into
+`results/` by hand bypasses the question; and none of this inspects what a
+checkpoint would do.
 
 ### Shared memory (`/dev/shm`)
 

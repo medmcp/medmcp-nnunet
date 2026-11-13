@@ -6,7 +6,7 @@ from typing import Any, Literal, TypedDict
 
 from medmcp_nnunet.tools import _jobs, _worker
 from medmcp_nnunet.tools._paths import image_stem, resolve_dirs
-from medmcp_nnunet.tools.models import describe_model, resolve_model_dir
+from medmcp_nnunet.tools.models import describe_model, require_trusted, resolve_model_dir
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
 Checkpoint = Literal["checkpoint_final.pth", "checkpoint_best.pth", "checkpoint_latest.pth"]
@@ -140,6 +140,8 @@ def predict(
             raise
         dirs = None  # an explicit model folder needs no nnU-Net root
     mdir = resolve_model_dir(dirs, model_dir, dataset, configuration, trainer, plans)
+    # Before anything reads a checkpoint: loading one runs the code it may contain.
+    require_trusted(mdir)
     info = describe_model(mdir)
     if info["configuration"] == "3d_cascade_fullres":
         raise ValueError(
