@@ -32,10 +32,31 @@ def make_model(
     configuration: str = "3d_fullres",
     folds: dict[str, list[str]] | None = None,
     channels: list[str] | None = None,
+    trained_here: bool = True,
 ) -> Path:
-    """Create a fake trained-model folder; ``folds`` maps fold -> checkpoint names."""
+    """Create a fake trained-model folder; ``folds`` maps fold -> checkpoint names.
+
+    ``trained_here`` also writes the training job's record, which is what tells a
+    model of this workspace from one that came from elsewhere.
+    """
     mdir = dirs.results / dataset / f"{trainer}__{plans}__{configuration}"
     mdir.mkdir(parents=True)
+    if trained_here:
+        jdir = dirs.jobs / f"{dataset}__{configuration}__fold0__{trainer}__{plans}"
+        jdir.mkdir(parents=True, exist_ok=True)
+        (jdir / "state.json").write_text(
+            json.dumps(
+                {
+                    "status": "done",
+                    "request": {
+                        "dataset_name": dataset,
+                        "trainer": trainer,
+                        "plans": plans,
+                        "configuration": configuration,
+                    },
+                }
+            )
+        )
     (mdir / "plans.json").write_text(json.dumps({"configurations": {configuration: {}}}))
     ch = channels or ["MRI"]
     (mdir / "dataset.json").write_text(

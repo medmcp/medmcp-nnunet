@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outlives the chat, other GPU tools and a core restart. Without the offer the
   in-container process and its two-minute warning stay as they were.
   `training_status` reports `runs_in`.
+- Models from elsewhere need the user's confirmation, because loading an nnU-Net
+  checkpoint runs the code it may contain. `install_model` only inspects by default
+  (JSON files only, no checkpoint is read) and returns a warning and where the file
+  came from; it installs with `i_trust_this_source=true`, which the assistant may
+  pass only after the user said yes, and records the confirmation in the model
+  folder (`medmcp_model_source.json`). `predict` refuses a model that was neither
+  trained in this workspace nor confirmed. Model descriptions carry `source`.
 - `install_model` loads models from elsewhere in the layouts they are shared in:
   export zips, zipped / tarred / plain results folders (also wrapped in further
   folders), single model folders, one fold or only `checkpoint_best.pth`. nnU-Net
