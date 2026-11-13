@@ -116,3 +116,67 @@ def test_predict_worker_exits_after_call_while_training(dirs: NnunetDirs, tmp_pa
         )
         predict([img], model_dir=mdir, output_dir=tmp_path / "o", nnunet_dir=dirs.root)
     assert [c["_kw"]["one_shot"] for c in calls] == [False, True]
+
+
+def test_predict_reports_channel_assignment_and_name_mismatch(
+    dirs: NnunetDirs, tmp_path: Path
+) -> None:
+    """The result says which file went in as which channel, and flags a swap."""
+    make_model(dirs, channels=["T1", "FLAIR"])
+    t1, fl = _inputs(tmp_path, ["s1_T1.nii.gz", "s1_FLAIR.nii.gz"])
+    with patch(_RUNNER, side_effect=_fake_runner([])):
+        ok = predict([[t1, fl]], dataset=4, nnunet_dir=dirs.root)
+        swapped = predict([[fl, t1]], dataset="4", nnunet_dir=dirs.root)
+    assert ok["channel_assignment"] == [{"T1": t1, "FLAIR": fl}]
+    assert ok["warnings"] == []
+    assert len(swapped["warnings"]) == 2 and "suggests 'FLAIR'" in swapped["warnings"][0]
+    assert "confirm the inputs" in swapped["_render"]
+
+
+def test_predict_names_say_nothing_no_warning(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """File names without any channel name produce no warning."""
+    make_model(dirs, channels=["T1", "FLAIR"])
+    a, b = _inputs(tmp_path, ["scan_a.nii.gz", "scan_b.nii.gz"])
+    with patch(_RUNNER, side_effect=_fake_runner([])):
+        assert predict([[a, b]], dataset="4", nnunet_dir=dirs.root)["warnings"] == []
+
+
+def test_predict_points_to_the_checkpoint_that_exists(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A model shared with only checkpoint_best says how to predict with it."""
+    mdir = make_model(dirs, folds={"0": ["checkpoint_best.pth"]})
+    (img,) = _inputs(tmp_path, ["a.nii.gz"])
+    with pytest.raises(FileNotFoundError, match=r"pass checkpoint='checkpoint_best\.pth'"):
+        predict([img], model_dir=mdir)
+
+
+def test_predict_reports_trainer_fallback(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A model whose trainer class is not installed predicts, with a warning."""
+    make_model(dirs)
+    (img,) = _inputs(tmp_path, ["a.nii.gz"])
+
+    def fake(request: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        return {**_fake_runner([])(request), "trainer_fallback": "MyTrainer"}
+
+    with patch(_RUNNER, side_effect=fake):
+        r = predict([img], dataset="4", nnunet_dir=dirs.root)
+    assert any("'MyTrainer' is not installed" in w for w in r["warnings"])
+
+
+def test_unknown_trainer_falls_back_to_base_trainer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """nnU-Net's trainer lookup returns the base trainer for a class it cannot find."""
+    import nnunetv2.inference.predict_from_raw_data as upstream
+    from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+    from medmcp_nnunet.tools import _run_predict
+
+    monkeypatch.setattr(
+        upstream,
+        "recursive_find_trainer_class_by_name",
+        upstream.recursive_find_trainer_class_by_name,
+    )
+    monkeypatch.setattr(_run_predict, "_FALLBACKS", [])
+    _run_predict._find_unknown_trainers()  # pyright: ignore[reportPrivateUsage]
+    lookup = upstream.recursive_find_trainer_class_by_name
+    assert lookup("TrainerNobodyHasInstalled") is nnUNetTrainer
+    assert _run_predict._FALLBACKS == ["TrainerNobodyHasInstalled"]  # pyright: ignore[reportPrivateUsage]
+    assert lookup("nnUNetTrainer_5epochs").__name__ == "nnUNetTrainer_5epochs"
