@@ -223,3 +223,21 @@ def test_a_core_job_records_its_id_in_the_state(
     jid = "Dataset004_Hippocampus__2d__fold0__nnUNetTrainer__nnUNetPlans"
     state = _jobs.read_state(dirs.jobs / jid)
     assert state is not None and state["core_job_id"] == "0123456789ab"
+
+
+def test_core_progress_from_the_training_log(tmp_path: Path) -> None:
+    """Epoch, best pseudo-Dice and time left, as the core's jobs list shows them."""
+    from medmcp_nnunet.job import core_progress
+
+    fold = tmp_path / "fold_0"
+    fold.mkdir()
+    (fold / "training_log_2026_1_1_00_00_00.txt").write_text(
+        "2026-01-01 00:00:00.000000: Epoch 0\n"
+        "2026-01-01 00:01:00.000000: Epoch time: 60.0 s\n"
+        "2026-01-01 00:01:00.000000: Yayy! New best EMA pseudo Dice: 0.8123\n"
+        "2026-01-01 00:01:00.000000: Epoch 1\n"
+        "2026-01-01 00:02:00.000000: Epoch time: 60.0 s\n"
+    )
+    got = core_progress({"output_folder": str(fold), "num_epochs": 10})
+    assert got == {"text": "epoch 2/10 · pseudo-Dice 0.81 · ~8 min left", "fraction": 0.2}
+    assert core_progress({"num_epochs": 10}) is None

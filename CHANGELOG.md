@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A training run as a core job reports its progress to the core (epoch, best EMA pseudo-Dice,
+  time left) through `MEDMCP_JOB_PROGRESS`; MedMCP shows it in the header.
 - `create_dataset(source_dir=…)`: a folder with `imagesTr/` and `labelsTr/` (Decathlon or
   nnU-Net raw layout) is paired by file name, with channel and label names from its
   `dataset.json`. No file lists to build.

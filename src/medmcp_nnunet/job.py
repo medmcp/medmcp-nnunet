@@ -49,6 +49,55 @@ from medmcp_nnunet.tools._proc import with_ext_trainers
 JsonDict = dict[str, Any]
 
 EXIT_STOPPED = 143
+# Set by a MedMCP core that runs stack jobs: a JSON file it shows in its jobs
+# list, {"fraction": 0..1, "text": "..."}.
+CORE_PROGRESS_ENV = "MEDMCP_JOB_PROGRESS"
+
+
+def _fmt_minutes(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
+
+
+def core_progress(state: JsonDict) -> JsonDict | None:
+    """Epoch, best EMA pseudo-Dice and time left, as the core's jobs list shows it."""
+    folder = state.get("output_folder")
+    num_epochs = state.get("num_epochs")
+    if not folder:
+        return None
+    progress = _jobs.parse_progress(Path(str(folder)))
+    done = int(progress.get("epochs_completed") or 0)
+    parts: list[str] = []
+    fraction: float | None = None
+    if isinstance(num_epochs, int) and num_epochs > 0:
+        parts.append(f"epoch {done}/{num_epochs}")
+        fraction = min(1.0, done / num_epochs)
+        mean = progress.get("mean_epoch_time_sec")
+        if isinstance(mean, int | float) and done < num_epochs:
+            parts.append(f"~{_fmt_minutes((num_epochs - done) * float(mean))} left")
+    else:
+        parts.append(f"epoch {done}")
+    best = progress.get("best_ema_pseudo_dice")
+    if isinstance(best, int | float):
+        parts.insert(1, f"pseudo-Dice {best:.2f}")
+    out: JsonDict = {"text": " · ".join(parts)}
+    if fraction is not None:
+        out["fraction"] = round(fraction, 4)
+    return out
+
+
+def _write_core_progress(state: JsonDict) -> None:
+    """Best effort: a job without a core, or a progress file it cannot write, still trains."""
+    target = os.environ.get(CORE_PROGRESS_ENV, "").strip()
+    if not target:
+        return
+    with contextlib.suppress(Exception):
+        progress = core_progress(state)
+        if progress is None:
+            return
+        tmp = Path(target).with_suffix(".tmp")
+        tmp.write_text(json.dumps(progress), encoding="utf-8")
+        os.replace(tmp, target)
 
 
 class _Job:
@@ -79,6 +128,7 @@ class _Job:
                 return
             with contextlib.suppress(OSError):
                 self.update({})
+            _write_core_progress(self.state)
 
     def stop(self) -> None:
         """Record 'stopped' and terminate this process and its worker processes."""
