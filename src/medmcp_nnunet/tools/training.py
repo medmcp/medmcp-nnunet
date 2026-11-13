@@ -7,14 +7,23 @@ as a detached process and returns at once; the job writes its state and log unde
 ``<nnunet_dir>/jobs/<job_id>/``. The other tools read only those files and
 nnU-Net's own logs and checkpoints, so they work from any container.
 
-Limit, stated in every result: the job runs inside the stack container, and the
-core's backend pool removes that container once it is idle -- 120 s after the last
-tool call by default (a background job does not count as activity), at once when
-another GPU stack needs the slot, and when the core restarts. A training started
-here therefore only runs while the stack keeps being called. It is not lost:
-``resume_training`` continues from the latest checkpoint. A full training has to
-run as its own container (``medmcp-nnunet-job``, see the README); the tools here
-follow and stop such a job through its files.
+Where the job runs depends on the core:
+
+- A core that runs stack jobs says so (``MEDMCP_JOBS=1`` in this container's
+  environment). ``start_training`` / ``resume_training`` then validate the call
+  and answer with a ``medmcp_job`` request instead of spawning anything; the core
+  starts ``medmcp-nnunet-job call <tool> <arguments>`` in a container of its own,
+  with the arguments the person approved. That container is outside the core's
+  backend pool, so the training keeps running when the chat is idle or closed and
+  when the core restarts.
+- Otherwise the job is a detached process inside the stack container, and the
+  core's backend pool removes that container once it is idle -- 120 s after the
+  last tool call by default (a background job does not count as activity), at
+  once when another GPU stack needs the slot, and when the core restarts. Such a
+  training only runs while the stack keeps being called, and every result says
+  so. It is not lost: ``resume_training`` continues from the latest checkpoint.
+
+Either way the tools here follow and stop a job through its files.
 """
 
 import json
@@ -24,7 +33,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from medmcp_nnunet.tools import _jobs, _proc, _worker
 from medmcp_nnunet.tools._paths import (
@@ -58,6 +67,27 @@ SESSION_WARNING = (
 )
 
 
+# Set by a MedMCP core that starts stack jobs itself: it acts on the ``medmcp_job``
+# entry of a start/resume result and runs the training in its own container.
+JOBS_ENV = "MEDMCP_JOBS"
+# Set in that job container; recorded in the job's state so status can say where it runs.
+JOB_ID_ENV = "MEDMCP_JOB_ID"
+
+JOB_NOTE = (
+    "MedMCP runs this training as a background job in a container of its own. It keeps "
+    "running when this chat is idle or closed, while other tools are used, and when "
+    "MedMCP restarts; it ends when the training is done, when it is stopped "
+    "(stop_training, or Stop in the Tool stacks window), or when the server itself is "
+    "shut down. Only one background job runs at a time. A stopped or interrupted "
+    "training is not lost: resume_training(job_id) continues from its latest checkpoint."
+)
+
+
+def core_runs_jobs() -> bool:
+    """Whether the core offered to run training as a job of its own."""
+    return os.environ.get(JOBS_ENV, "").strip() == "1"
+
+
 class StartTrainingResult(TypedDict):
     """Result of start_training / resume_training."""
 
@@ -74,6 +104,9 @@ class StartTrainingResult(TypedDict):
     error: str | None
     note: str
     _render: str
+    # Present when the training is handed to the core as a background job: the
+    # request on the way out, replaced by the core with what it did about it.
+    medmcp_job: NotRequired[dict[str, Any]]
 
 
 class StopTrainingResult(TypedDict):
@@ -138,20 +171,9 @@ def _check_preprocessed(
     return {**parent_cfg, **cfg}
 
 
-def _launch(
-    dirs: NnunetDirs,
-    job_id: str,
-    request: JsonDict,
-    *,
-    continue_training: bool,
-) -> subprocess.Popen[bytes]:
-    jdir = _jobs.job_dir(dirs, job_id)
-    jdir.mkdir(parents=True, exist_ok=True)
-    _jobs.clear_stop(jdir)
+def job_argv(dirs: NnunetDirs, request: JsonDict, *, continue_training: bool) -> list[str]:
+    """``medmcp-nnunet-job`` arguments (from ``train`` on) for a validated request."""
     cmd = [
-        sys.executable,
-        "-m",
-        "medmcp_nnunet.job",
         "train",
         "--nnunet-dir",
         str(dirs.root),
@@ -180,6 +202,25 @@ def _launch(
         cmd += ["--num-epochs", str(request["num_epochs"])]
     if request.get("smauglab_config"):
         cmd += ["--smauglab-config", str(request["smauglab_config"])]
+    return cmd
+
+
+def _launch(
+    dirs: NnunetDirs,
+    job_id: str,
+    request: JsonDict,
+    *,
+    continue_training: bool,
+) -> subprocess.Popen[bytes]:
+    jdir = _jobs.job_dir(dirs, job_id)
+    jdir.mkdir(parents=True, exist_ok=True)
+    _jobs.clear_stop(jdir)
+    cmd = [
+        sys.executable,
+        "-m",
+        "medmcp_nnunet.job",
+        *job_argv(dirs, request, continue_training=continue_training),
+    ]
     # When nnU-Net's folders came from the nnUNet_* environment, the job inherits it.
     env = child_env(dirs.env())
     with (jdir / _jobs.LOG_FILE).open("ab") as log:
@@ -248,8 +289,14 @@ def _start(
 
     # The predict worker may hold the model and its CUDA context on the same GPU.
     _worker.stop_predict_worker()
-    proc = _launch(dirs, job_id, request, continue_training=continue_training)
-    seen = _watch_startup(dirs, job_id, proc)
+    as_job = core_runs_jobs()
+    if as_job:
+        # The core starts the job (see the module docstring); nothing runs here.
+        _jobs.clear_stop(jdir)
+        seen: JsonDict = {"status": "requested", "error": None}
+    else:
+        proc = _launch(dirs, job_id, request, continue_training=continue_training)
+        seen = _watch_startup(dirs, job_id, proc)
     out = _fold_folder(
         dirs,
         dataset,
@@ -261,15 +308,32 @@ def _start(
     status = str(seen["status"])
     error = seen.get("error")
     verb = "Resumed" if continue_training else "Started"
-    render = (
-        "DISPLAY RULES:\n"
-        "Report: job_id, status, dataset, configuration, fold, trainer, and the output folder.\n"
-        f"If status is failed, show error and stop. Otherwise say training was {verb.lower()} "
-        "in the background and repeat this note verbatim: " + SESSION_WARNING + "\n"
-        "NEXT ACTION: Tell the user they can ask for progress at any time "
-        "(training_status). Do not poll in a loop unless the user asks you to wait."
-    )
-    return {
+    note = JOB_NOTE if as_job else SESSION_WARNING
+    if as_job:
+        render = (
+            "DISPLAY RULES:\n"
+            "Report: job_id, dataset, configuration, fold, trainer, and the output folder.\n"
+            "Look at medmcp_job: only if it says started: true was the training "
+            f"{verb.lower()}. Then say so and repeat this note verbatim: " + JOB_NOTE + "\n"
+            "If medmcp_job does not say started: true, the training was NOT started; say "
+            "that plainly and do not claim it is running.\n"
+            "NEXT ACTION: Tell the user they can ask for progress at any time "
+            "(training_status), also from a new chat. Do not poll in a loop unless the "
+            "user asks you to wait."
+        )
+    else:
+        render = (
+            "DISPLAY RULES:\n"
+            "Report: job_id, status, dataset, configuration, fold, trainer, and the output "
+            "folder.\n"
+            f"If status is failed, show error and stop. Otherwise say training was "
+            f"{verb.lower()} in the background and repeat this note verbatim: "
+            + SESSION_WARNING
+            + "\n"
+            "NEXT ACTION: Tell the user they can ask for progress at any time "
+            "(training_status). Do not poll in a loop unless the user asks you to wait."
+        )
+    result: StartTrainingResult = {
         "job_id": job_id,
         "status": status,
         "dataset": dataset,
@@ -281,9 +345,12 @@ def _start(
         "output_folder": str(out),
         "log": str(jdir / _jobs.LOG_FILE),
         "error": str(error) if error else None,
-        "note": SESSION_WARNING,
+        "note": note,
         "_render": render,
     }
+    if as_job:
+        result["medmcp_job"] = {"name": job_id}
+    return result
 
 
 def start_training(
@@ -310,11 +377,11 @@ def start_training(
     written to ``<nnunet_dir>/jobs/<job_id>/``, the model to
     ``<nnunet_dir>/results/<Dataset>/<trainer>__<plans>__<configuration>/fold_<fold>``.
 
-    The training stops when MedMCP removes the idle tool container (about two
-    minutes without an nnU-Net tool call; see the result's ``note``), so from the
-    chat this suits short runs; resume_training continues from the latest
-    checkpoint. Multi-hour trainings are started as a detached job by the
-    administrator and followed here with training_status.
+    How long it keeps running is stated in the result's ``note``: with a MedMCP
+    that runs background jobs, until it is done or stopped, also when the chat is
+    closed; with an older MedMCP only while the nnU-Net tools keep being called
+    (about two minutes of silence end it; resume_training continues from the
+    latest checkpoint).
 
     Args:
         dataset: Dataset id (e.g. ``"4"``) or full name (``"Dataset004_Hippocampus"``).
@@ -358,6 +425,51 @@ def start_training(
         FileExistsError: the fold already has checkpoints and ``overwrite`` is False.
         RuntimeError: another training is running, or this one already is.
     """
+    dirs, request = prepare_start(
+        dataset=dataset,
+        configuration=configuration,
+        fold=fold,
+        trainer=trainer,
+        plans=plans,
+        device=device,
+        checkpoint_every=checkpoint_every,
+        num_workers=num_workers,
+        num_epochs=num_epochs,
+        smauglab_config=smauglab_config,
+        pretrained_weights=pretrained_weights,
+        overwrite=overwrite,
+        nnunet_dir=nnunet_dir,
+    )
+    return _start(dirs, request, continue_training=False, allow_concurrent=allow_concurrent)
+
+
+def prepare_start(
+    dataset: str | int,
+    configuration: str = "3d_fullres",
+    fold: str | int = "0",
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetPlans",
+    device: Device = "auto",
+    checkpoint_every: int = 5,
+    num_workers: int | None = None,
+    num_epochs: int | None = None,
+    smauglab_config: str | None = None,
+    pretrained_weights: Path | None = None,
+    overwrite: bool = False,
+    allow_concurrent: bool = False,
+    nnunet_dir: Path | None = None,
+) -> tuple[NnunetDirs, JsonDict]:
+    """Validate a ``start_training`` call; return the folders and the job request.
+
+    Shared by the tool and by ``medmcp-nnunet-job call start_training``, which
+    runs the same call in the core's job container and so must refuse what the
+    tool refuses. ``allow_concurrent`` is accepted (it is one of the call's
+    arguments) and not used here.
+
+    Raises:
+        As ``start_training``.
+    """
+    del allow_concurrent
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
     name = find_dataset_name(dirs, dataset)
@@ -405,7 +517,7 @@ def start_training(
         "smauglab_config": str(smauglab_file) if smauglab_file else None,
         "pretrained_weights": str(pretrained_weights) if pretrained_weights else None,
     }
-    return _start(dirs, request, continue_training=False, allow_concurrent=allow_concurrent)
+    return dirs, request
 
 
 SMAUGLAB_CONFIGS = {
@@ -473,6 +585,34 @@ def resume_training(
         FileNotFoundError: no such job.
         RuntimeError: the job is still running.
     """
+    dirs, request = prepare_resume(
+        job_id=job_id,
+        device=device,
+        num_workers=num_workers,
+        checkpoint_every=checkpoint_every,
+        num_epochs=num_epochs,
+        nnunet_dir=nnunet_dir,
+    )
+    return _start(dirs, request, continue_training=True, allow_concurrent=allow_concurrent)
+
+
+def prepare_resume(
+    job_id: str,
+    device: Device | None = None,
+    num_workers: int | None = None,
+    checkpoint_every: int | None = None,
+    num_epochs: int | None = None,
+    allow_concurrent: bool = False,
+    nnunet_dir: Path | None = None,
+) -> tuple[NnunetDirs, JsonDict]:
+    """Validate a ``resume_training`` call; return the folders and the job request.
+
+    Shared by the tool and by ``medmcp-nnunet-job call resume_training``.
+
+    Raises:
+        As ``resume_training``.
+    """
+    del allow_concurrent
     dirs = resolve_dirs(nnunet_dir)
     jdir = _jobs.job_dir(dirs, job_id)
     state = _jobs.read_state(jdir)
@@ -494,7 +634,7 @@ def resume_training(
     if num_epochs is not None:
         request["num_epochs"] = num_epochs
     request["pretrained_weights"] = None  # nnU-Net refuses --c together with weights
-    return _start(dirs, request, continue_training=True, allow_concurrent=allow_concurrent)
+    return dirs, request
 
 
 def _job_summary(dirs: NnunetDirs, state: JsonDict, *, detailed: bool) -> JsonDict:
@@ -551,6 +691,9 @@ def _job_summary(dirs: NnunetDirs, state: JsonDict, *, detailed: bool) -> JsonDi
         "validation_dice": state.get("validation_dice", progress["final_validation_dice"]),
         "checkpoints": _jobs.checkpoints(out),
         "output_folder": str(out),
+        # "background job": a container of its own that outlives the chat;
+        # "tool container": ends when MedMCP removes the idle nnU-Net container.
+        "runs_in": "background job" if state.get("core_job_id") else "tool container",
     }
     hb = state.get("heartbeat_at")
     if status in _jobs.ACTIVE and isinstance(hb, (int, float)):
@@ -598,8 +741,9 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
     dirs = resolve_dirs(nnunet_dir)
     _reap()
     hint = (
-        "If a job is interrupted or stopped, offer resume_training(job_id). A training "
-        "started from the chat is interrupted when its tool container has been idle for "
+        "If a job is interrupted or stopped, offer resume_training(job_id). A job whose "
+        "runs_in is 'background job' keeps running without the chat; one whose runs_in is "
+        "'tool container' is interrupted when the nnU-Net tools have not been called for "
         "about two minutes."
     )
     if job_id is None:
@@ -628,8 +772,10 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
         "If status is done: report validation_dice (mean foreground Dice on this fold's "
         "validation cases) and offer predict or export_model.\n"
         "If failed: show error and the relevant part of log_tail.\n"
-        "If interrupted: say the container that ran it was removed (idle, or MedMCP "
-        "restarted) and nothing is lost; offer resume_training.\n"
+        "If interrupted: say the container that ran it is gone (runs_in 'tool container': "
+        "it was idle for two minutes or MedMCP restarted; runs_in 'background job': it "
+        "was stopped from outside or the server was shut down) and nothing is lost; offer "
+        "resume_training.\n"
         "If heartbeat_age_sec is over 20, the job may have just died with its container; it "
         f"is reported interrupted once the heartbeat is {_jobs.STALE_AFTER_SEC:.0f}s old.\n"
         "NEXT ACTION: answer the user; do not poll repeatedly unless asked to wait."

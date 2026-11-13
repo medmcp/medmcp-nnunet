@@ -15,7 +15,13 @@ FROM ${BASE_IMAGE} AS runtime
 # tool_timeout_sec bounds the synchronous tools (predict on many cases,
 # plan_and_preprocess on a large dataset). Training never runs inside a tool call:
 # start_training returns at once and the job runs in the background (see README).
-LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills"}'
+#
+# job: a core that runs stack jobs starts `medmcp-nnunet-job call <tool> <arguments>`
+# in its own container for an approved call of one of these tools, so a training
+# outlives the chat (see README, "Long trainings"). watch_sec: how long the core
+# watches a new job for an immediate failure; shm_size: /dev/shm for the
+# augmentation workers' batches.
+LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills", "job": {"command": ["medmcp-nnunet-job", "call"], "tools": ["start_training", "resume_training"], "shm_size": "16g", "watch_sec": 15}}'
 
 # libgomp1 is needed by the torch / scikit-image OpenMP paths.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -70,8 +76,11 @@ ENV PATH=/app/.venv/bin:$PATH \
 # same image can run the standalone training job too:
 #   docker run ... <image>                                 -> stdio MCP server (what the core runs)
 #   docker run ... <image> medmcp-nnunet-job train --dataset 4 --configuration 2d --fold 0
+#   docker run ... <image> medmcp-nnunet-job call start_training '{"dataset": 4}'   (what a core with jobs runs)
 # Everything in a container ends when its main process exits; the core runs the
 # server with `docker run --rm -i` and removes the container when it is idle, so a
-# training started from the MCP server lives only while the stack is being called.
+# training started inside the MCP server's container lives only while the stack is
+# being called. A core that runs stack jobs starts the training in a container of
+# its own instead (the "job" entry of the label above).
 ENTRYPOINT ["tini", "--"]
 CMD ["medmcp-nnunet"]

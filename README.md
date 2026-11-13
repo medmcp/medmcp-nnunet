@@ -39,9 +39,12 @@ Training takes hours to days, while a tool call has a timeout (2 h for this stac
 15 min by default) and the stack container is ephemeral. So training never runs in
 a tool call:
 
-- `start_training` launches the standalone job entrypoint
-  (`medmcp-nnunet-job train ...`) as a detached process (own session, stdin closed,
-  output to the job log — never to the MCP stdout) and returns its `job_id`.
+- `start_training` hands the training to the standalone job entrypoint
+  (`medmcp-nnunet-job`) and returns its `job_id`. Where that job runs depends on
+  the core (next two sections): as a **background job in its own container** with
+  a core that runs stack jobs, else as a detached process inside the stack
+  container (own session, stdin closed, output to the job log — never to the MCP
+  stdout).
 - The job writes everything to the workspace: `<nnunet_dir>/jobs/<job_id>/state.json`
   (status, pid, host, timestamps, exit code, error, a heartbeat every 10 s, and the
   request), `job.log`, and nnU-Net's own results and checkpoints.
@@ -55,7 +58,46 @@ a tool call:
 - `stop_training` drops a stop request into the job folder (the job polls it, so this
   works across containers) and signals the job's process group if it runs here.
 
-**Limit:** the job runs inside the stack container, and the core (0.7.4) runs stack
+### With a core that runs stack jobs
+
+The image's `org.medmcp.stack` label declares a job runner:
+
+```json
+"job": {"command": ["medmcp-nnunet-job", "call"],
+        "tools": ["start_training", "resume_training"],
+        "shm_size": "16g", "watch_sec": 15}
+```
+
+A core that supports it sets `MEDMCP_JOBS=1` in the stack container. Then
+`start_training` / `resume_training` validate the call as always (dataset
+preprocessed, no checkpoints overwritten, no other training running) but start
+nothing themselves: their result carries `medmcp_job`, and the core starts
+
+```
+medmcp-nnunet-job call start_training '{"dataset": 4, "fold": 0, ...}'
+```
+
+in a container of its own — the same image, isolation and workspace mount, no
+network, with exactly the arguments the user approved in the dialog. `call` runs
+the same validation again and then trains. That container is not part of the core's
+backend pool, so **the training keeps running when the chat is idle or closed, when
+other GPU tools are used, and when the core restarts or is updated.** It ends when
+the training is done, on `stop_training` (the stop file; the job stops within one
+heartbeat, 10 s), on Stop in the core's Tool stacks window or `/api/jobs`, or when
+the server is shut down (then `resume_training` continues from the last
+checkpoint). The core runs one job at a time by default and refuses a second one.
+The result's `note` says this, and `medmcp_job.started` says whether the core
+really started it; `training_status` reports `runs_in: "background job"`.
+
+Checked on a DGX Spark with the core branch `feat/stack-jobs`: a 40-epoch training
+of 40 hippocampus cases, started from a chat, kept running for more than ten
+minutes without any tool call, through a restart of the core and a call to another
+GPU stack, and was followed and stopped from other chats.
+
+### Without one: the two-minute limit
+
+With a core that does not run jobs (0.7.4 and before), or when jobs are switched
+off (`MEDMCP_STACK_JOBS=0`), the job runs inside the stack container, and the core runs stack
 containers through its backend pool, which is always on when the agent is isolated
 (both compose files set that). The pool removes a stack container when no tool call
 is in flight and it has been idle for its TTL (120 s by default), at once when
@@ -68,8 +110,9 @@ for a test run of a few epochs, not for a real training. It can always be resume
 
 ### Long trainings
 
-Until the core runs jobs itself, a training of hours or days is started on the
-server as its own container, with the core's hardening flags and the workspace
+With a core that runs stack jobs there is nothing to do: `start_training` from the
+chat is a long training. Without one, a training of hours or days is started on
+the server as its own container, with the core's hardening flags and the workspace
 mounted at its own path:
 
 ```bash
@@ -89,9 +132,7 @@ from another container within 10 s). The output goes to the job log
 (`<nnunet_dir>/jobs/<job_id>/job.log`), not to `docker logs`. After a
 reboot or `docker stop`, run the command again with `--continue` (or
 `resume_training` for a short remainder). Remove the finished container with
-`docker rm`. Lifting the limit properly needs the core to start this container
-itself (`docker run -d` of this image, running `medmcp-nnunet-job`); the job
-entrypoint and the file-based state are built for that.
+`docker rm`.
 
 ### Where nnU-Net's data lives
 
