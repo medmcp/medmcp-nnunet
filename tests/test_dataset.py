@@ -231,3 +231,60 @@ def test_plan_default_processes_capped_by_cpus(
         assert "-np" not in argv
     else:
         assert argv[argv.index("-np") + 1 :][:4] == expected
+
+
+def _msd_folder(root: Path, n: int = 3, v2: bool = False, meta: bool = True) -> Path:
+    """A Decathlon-style (or nnU-Net v2 raw) folder with imagesTr/labelsTr/dataset.json."""
+    rng = np.random.default_rng(1)
+    for i in range(n):
+        img_name = f"case{i}_0000.nii.gz" if v2 else f"case{i}.nii.gz"
+        _write(root / "imagesTr" / img_name, rng.random((6, 7, 8)).astype(np.float32))
+        lab = np.zeros((6, 7, 8), dtype=np.uint8)
+        lab[1:3, 1:3, 1:3] = 1
+        lab[3:5, 3:5, 3:5] = 2
+        _write(root / "labelsTr" / f"case{i}.nii.gz", lab)
+    (root / "imagesTr" / "._case0.nii.gz").write_bytes(b"macOS resource fork")
+    if meta:
+        content: dict[str, Any] = (
+            {"channel_names": {"0": "T2"}, "labels": {"background": 0, "ant": 1, "post": 2}}
+            if v2
+            else {
+                "modality": {"0": "MRI"},
+                "labels": {"0": "background", "1": "Anterior", "2": "Posterior"},
+            }
+        )
+        (root / "dataset.json").write_text(json.dumps(content))
+    return root
+
+
+@pytest.mark.parametrize("v2", [False, True])
+def test_source_dir_pairs_cases_and_reads_names(dirs: NnunetDirs, tmp_path: Path, v2: bool) -> None:
+    """A folder in MSD or nnU-Net v2 layout needs no file lists."""
+    src = _msd_folder(tmp_path / "src", v2=v2)
+    r = create_dataset(4, "Hippo", source_dir=src, nnunet_dir=dirs.root)
+    assert r["created"], r["errors"]
+    assert r["num_cases"] == 3
+    assert r["channel_names"] == (["T2"] if v2 else ["MRI"])
+    assert r["label_names"][0] == "background" and len(r["label_names"]) == 3
+    names = sorted(p.name for p in (dirs.raw / "Dataset004_Hippo" / "imagesTr").iterdir())
+    assert names == ["case0_0000.nii.gz", "case1_0000.nii.gz", "case2_0000.nii.gz"]
+
+
+def test_source_dir_without_dataset_json_asks_for_names(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Without dataset.json the names must be given; with them it works."""
+    src = _msd_folder(tmp_path / "src", meta=False)
+    with pytest.raises(ValueError, match="channel_names"):
+        create_dataset(5, "NoMeta", source_dir=src, nnunet_dir=dirs.root)
+    r = create_dataset(
+        5, "NoMeta", channel_names=["T1"], label_names=LABELS, source_dir=src, nnunet_dir=dirs.root
+    )
+    assert r["created"], r["errors"]
+
+
+def test_source_dir_reports_labels_without_images(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A label with no matching image is named, nothing is written."""
+    src = _msd_folder(tmp_path / "src")
+    (src / "imagesTr" / "case2.nii.gz").unlink()
+    with pytest.raises(ValueError, match="case2"):
+        create_dataset(6, "Broken", source_dir=src, nnunet_dir=dirs.root)
+    assert not (dirs.raw / "Dataset006_Broken").exists()

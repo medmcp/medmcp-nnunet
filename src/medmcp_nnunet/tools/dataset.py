@@ -4,7 +4,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from medmcp_nnunet.tools._paths import (
     DATASET_RE,
@@ -101,13 +101,108 @@ def _case_ids(images: list[list[str]], labels: list[str], given: list[str] | Non
     return ids
 
 
+_CHANNEL_SUFFIX = re.compile(r"^(?P<case>.+)_(?P<ch>\d{4})$")
+
+
+def _images_in(folder: Path) -> list[Path]:
+    """Image files in *folder*, without hidden files (macOS ``._`` forks)."""
+    return sorted(
+        p
+        for p in folder.iterdir()
+        if p.is_file() and not p.name.startswith(".") and image_ending(p) in _SUPPORTED_ENDINGS
+    )
+
+
+def _names_from_json(meta: JsonDict) -> tuple[list[str] | None, list[str] | None]:
+    """Channel and label names from an MSD or nnU-Net v2 ``dataset.json``."""
+    channels: list[str] | None = None
+    channels_raw: object = meta.get("channel_names") or meta.get("modality")
+    if isinstance(channels_raw, dict) and channels_raw:
+        items = [(str(k), str(v)) for k, v in cast("dict[object, object]", channels_raw).items()]
+        if all(k.isdigit() for k, _ in items):
+            channels = [v for _, v in sorted(items, key=lambda kv: int(kv[0]))]
+    labels: list[str] | None = None
+    labels_raw: object = meta.get("labels")
+    if isinstance(labels_raw, dict) and labels_raw:
+        pairs: list[tuple[int, str]] = []
+        for k, v in cast("dict[object, object]", labels_raw).items():
+            if str(k).isdigit():  # MSD: {"0": "background", "1": "Anterior"}
+                pairs.append((int(str(k)), str(v)))
+            elif isinstance(v, int):  # nnU-Net v2: {"background": 0, "anterior": 1}
+                pairs.append((v, str(k)))
+        pairs.sort()
+        if pairs and [v for v, _ in pairs] == list(range(len(pairs))):
+            labels = [name for _, name in pairs]
+            labels[0] = "background"
+    return channels, labels
+
+
+def _cases_from_folder(
+    source_dir: Path,
+) -> tuple[list[list[str] | str], list[str], list[str] | None, list[str] | None]:
+    """Pair images and labels in a folder laid out as MSD or nnU-Net raw data.
+
+    ``<source_dir>/imagesTr`` and ``<source_dir>/labelsTr``: either one image per
+    case with the label's file name (MSD), or ``<case>_0000``, ``<case>_0001`` …
+    per channel (nnU-Net v2). Channel and label names come from
+    ``dataset.json`` when it is there.
+    """
+    images_dir, labels_dir = source_dir / "imagesTr", source_dir / "labelsTr"
+    if not images_dir.is_dir() or not labels_dir.is_dir():
+        raise FileNotFoundError(
+            f"{source_dir} has no imagesTr/ and labelsTr/ folders; pass images and labels "
+            "as lists instead."
+        )
+    label_files = _images_in(labels_dir)
+    if not label_files:
+        raise ValueError(f"no label files in {labels_dir}")
+    by_case: dict[str, dict[int, Path]] = {}
+    plain: dict[str, Path] = {}
+    for img in _images_in(images_dir):
+        stem = image_stem(img)
+        match = _CHANNEL_SUFFIX.match(stem)
+        if match:
+            by_case.setdefault(match["case"], {})[int(match["ch"])] = img
+        plain[stem] = img
+    images: list[list[str] | str] = []
+    labels: list[str] = []
+    missing: list[str] = []
+    for lab in label_files:
+        case = image_stem(lab)
+        if case in by_case:
+            chans = by_case[case]
+            images.append([str(chans[i]) for i in sorted(chans)])
+        elif case in plain:
+            images.append([str(plain[case])])
+        else:
+            missing.append(lab.name)
+            continue
+        labels.append(str(lab))
+    if missing:
+        raise ValueError(
+            f"{len(missing)} label file(s) have no image in {images_dir}: {missing[:5]}"
+        )
+    channels: list[str] | None = None
+    names: list[str] | None = None
+    meta_path = source_dir / "dataset.json"
+    if meta_path.is_file():
+        try:
+            meta: object = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        if isinstance(meta, dict):
+            channels, names = _names_from_json(cast("JsonDict", meta))
+    return images, labels, channels, names
+
+
 def create_dataset(
     dataset_id: int,
     dataset_name: str,
-    images: list[list[str] | str],
-    labels: list[str],
-    channel_names: list[str],
-    label_names: list[str],
+    images: list[list[str] | str] | None = None,
+    labels: list[str] | None = None,
+    channel_names: list[str] | None = None,
+    label_names: list[str] | None = None,
+    source_dir: Path | None = None,
     case_ids: list[str] | None = None,
     copy_mode: Literal["copy", "symlink"] = "copy",
     description: str | None = None,
@@ -123,11 +218,19 @@ def create_dataset(
     nnU-Net's ``<case>_<channel:04d>`` file naming. Nothing is written if any case
     fails validation; the errors are returned.
 
+    For a folder that already has ``imagesTr/`` and ``labelsTr/`` (Medical
+    Segmentation Decathlon, nnU-Net raw data, most public datasets) pass
+    ``source_dir`` instead of ``images`` and ``labels``: the cases are paired by
+    file name, and ``channel_names``/``label_names`` are read from its
+    ``dataset.json`` unless given. Never build the file lists with a script.
+
     Args:
         dataset_id: Integer id 1-999 (becomes the three-digit XXX). Must not clash
             with an existing, differently named dataset.
         dataset_name: Short name, letters/digits/underscore/hyphen (e.g.
             ``"Hippocampus"``).
+        source_dir: A folder with ``imagesTr/`` and ``labelsTr/`` (and usually
+            ``dataset.json``); replaces ``images`` and ``labels``.
         images: One entry per case: the list of that case's channel files, in the
             order of ``channel_names`` (a single-channel dataset still uses
             ``[["a.nii.gz"], ["b.nii.gz"], ...]``). Every case needs every channel.
@@ -161,6 +264,21 @@ def create_dataset(
     full_name = f"Dataset{int(dataset_id):03d}_{dataset_name}"
     if not DATASET_RE.match(full_name):
         raise ValueError(f"invalid dataset name {full_name}")
+    if source_dir is not None:
+        if images or labels:
+            raise ValueError("pass either source_dir or images and labels, not both")
+        images, labels, json_channels, json_labels = _cases_from_folder(Path(source_dir))
+        channel_names = channel_names or json_channels
+        label_names = label_names or json_labels
+        if not channel_names or not label_names:
+            raise ValueError(
+                f"{source_dir} has no dataset.json naming the channels and labels; pass "
+                'channel_names (e.g. ["T1"]) and label_names (e.g. ["background", "lesion"]).'
+            )
+    if images is None or labels is None:
+        raise ValueError("pass source_dir, or images and labels")
+    if channel_names is None or label_names is None:
+        raise ValueError("pass channel_names and label_names")
     if len(images) != len(labels):
         raise ValueError(f"{len(images)} image cases but {len(labels)} labels")
     if not images:
