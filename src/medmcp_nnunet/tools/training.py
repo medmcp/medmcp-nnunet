@@ -8,9 +8,13 @@ as a detached process and returns at once; the job writes its state and log unde
 nnU-Net's own logs and checkpoints, so they work from any container.
 
 Limit, stated in every result: the job runs inside the stack container, and the
-core runs one stack container per chat session (``docker run --rm``). Ending the
-session, restarting the agent, or updating MedMCP stops the training. It is not
-lost: ``resume_training`` continues from the latest checkpoint.
+core's backend pool removes that container once it is idle -- 120 s after the last
+tool call by default (a background job does not count as activity), at once when
+another GPU stack needs the slot, and when the core restarts. A training started
+here therefore only runs while the stack keeps being called. It is not lost:
+``resume_training`` continues from the latest checkpoint. A full training has to
+run as its own container (``medmcp-nnunet-job``, see the README); the tools here
+follow and stop such a job through its files.
 """
 
 import json
@@ -42,9 +46,15 @@ _LAUNCHED: dict[str, subprocess.Popen[bytes]] = {}
 _STARTUP_WATCH_SEC = 20.0
 
 SESSION_WARNING = (
-    "Training runs in the background inside this session's stack container: it stops "
-    "if the chat session ends, the agent restarts, or MedMCP is updated. It can be "
-    "resumed from its latest checkpoint with resume_training(job_id)."
+    "Training runs in the background inside the nnU-Net tool container, and MedMCP "
+    "removes that container when it is idle: about two minutes after the last nnU-Net "
+    "tool call, as soon as another GPU tool is used, and when MedMCP restarts. A "
+    "training started from the chat therefore only keeps running while it is being "
+    "followed here, which suits short test runs. A full training (hours to days) has to "
+    "be started by the administrator as a detached job on the server (README, 'Long "
+    "trainings'); training_status and stop_training work on it from any chat. An "
+    "interrupted training is not lost: resume_training(job_id) continues from its "
+    "latest checkpoint."
 )
 
 
@@ -277,9 +287,9 @@ def _start(
 
 
 def start_training(
-    dataset: str,
+    dataset: str | int,
     configuration: str = "3d_fullres",
-    fold: str = "0",
+    fold: str | int = "0",
     trainer: str = "nnUNetTrainer",
     plans: str = "nnUNetPlans",
     device: Device = "auto",
@@ -300,8 +310,11 @@ def start_training(
     written to ``<nnunet_dir>/jobs/<job_id>/``, the model to
     ``<nnunet_dir>/results/<Dataset>/<trainer>__<plans>__<configuration>/fold_<fold>``.
 
-    Training stops when the chat session ends or the agent restarts; resume it with
-    resume_training, which continues from the latest checkpoint.
+    The training stops when MedMCP removes the idle tool container (about two
+    minutes without an nnU-Net tool call; see the result's ``note``), so from the
+    chat this suits short runs; resume_training continues from the latest
+    checkpoint. Multi-hour trainings are started as a detached job by the
+    administrator and followed here with training_status.
 
     Args:
         dataset: Dataset id (e.g. ``"4"``) or full name (``"Dataset004_Hippocampus"``).
@@ -316,7 +329,7 @@ def start_training(
             ResEnc planners produce e.g. ``"nnUNetResEncUNetMPlans"``).
         device: ``"auto"`` (cuda > mps > cpu), or force ``"cuda"`` / ``"mps"`` / ``"cpu"``.
         checkpoint_every: Write ``checkpoint_latest.pth`` every N epochs (nnU-Net's
-            own default is 50), bounding the work lost when the session ends.
+            own default is 50), bounding the work lost when the job is interrupted.
         num_workers: Data-augmentation worker processes. Default: nnU-Net's (12),
             capped by the container's CPUs; when their batches do not fit the
             container's /dev/shm they go through pipes instead (see README).
@@ -568,8 +581,8 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
     Reads only files under the workspace (the job's state file and nnU-Net's own
     training log and checkpoints), so it works in any session, including after the
     container that ran the job is gone. A job whose process is gone while its state
-    still says running is reported as ``interrupted`` (the session ended); resume it
-    with resume_training.
+    still says running is reported as ``interrupted`` (its container was removed);
+    resume it with resume_training.
 
     Args:
         job_id: Job to report on. Omit to list every job with a one-line summary.
@@ -585,8 +598,9 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
     dirs = resolve_dirs(nnunet_dir)
     _reap()
     hint = (
-        "If a job is interrupted or stopped, offer resume_training(job_id). Training "
-        "stops when the chat session ends or the agent restarts."
+        "If a job is interrupted or stopped, offer resume_training(job_id). A training "
+        "started from the chat is interrupted when its tool container has been idle for "
+        "about two minutes."
     )
     if job_id is None:
         jobs: list[JsonDict] = []
@@ -614,8 +628,9 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
         "If status is done: report validation_dice (mean foreground Dice on this fold's "
         "validation cases) and offer predict or export_model.\n"
         "If failed: show error and the relevant part of log_tail.\n"
-        "If interrupted: say the session that ran it ended; offer resume_training.\n"
-        "If heartbeat_age_sec is over 20, the job may have just died with its session; it "
+        "If interrupted: say the container that ran it was removed (idle, or MedMCP "
+        "restarted) and nothing is lost; offer resume_training.\n"
+        "If heartbeat_age_sec is over 20, the job may have just died with its container; it "
         f"is reported interrupted once the heartbeat is {_jobs.STALE_AFTER_SEC:.0f}s old.\n"
         "NEXT ACTION: answer the user; do not poll repeatedly unless asked to wait."
     )

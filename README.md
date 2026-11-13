@@ -24,7 +24,7 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 |---|---|---|---|
 | `list_models` | Trained models and datasets in the workspace | `dataset?` | Per model: dataset, trainer, plans, configuration, input channels, labels, folds with checkpoints and validation Dice; per dataset: preprocessed configurations |
 | `predict` | Segment cases with a trained model (fold ensemble) | `images: list[list[path]]` (channels per case, in the model's order), `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_<Dataset>_seg<ending>` per case, label legend, device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
-| `install_model` | Install an exported model zip into the workspace's results folder | `zip_path`, `overwrite` | Installed models (as `list_models`) |
+| `install_model` | Load an existing nnU-Net v2 model from elsewhere: export zip, zipped/tarred or plain results folder, single model folder | `model_path`, `overwrite`, `dataset_name?` | Installed models (as `list_models`): input channels in order, spacing, labels, licence, notes |
 | `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path and size |
 | `create_dataset` | Validate image/label files and assemble `DatasetXXX_Name` (imagesTr / labelsTr / dataset.json) | `dataset_id`, `dataset_name`, `images: list[list[path]]`, `labels`, `channel_names`, `label_names`, `case_ids?`, `copy_mode`, `overwrite` | Dataset folder, case count, median shape/spacing, voxels per label, errors / warnings |
 | `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) | `dataset`, `configurations` (default `2d`, `3d_fullres`), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?`, `gpu_memory_target_gb?`, `clean` | Plans identifier, per configuration patch/batch size, spacing, network; elapsed time; log |
@@ -55,14 +55,43 @@ a tool call:
 - `stop_training` drops a stop request into the job folder (the job polls it, so this
   works across containers) and signals the job's process group if it runs here.
 
-**Limit:** the job runs inside the stack container, and the core runs one container
-per chat session (`docker run --rm -i`). **Training stops when the chat session ends,
-the agent restarts, or MedMCP is updated** — and it can be resumed. Lifting this needs
-the core to run the job in its own container (`docker run -d` of this same image with
-the same hardening, GPU and workspace mount, running `medmcp-nnunet-job`); the job
-entrypoint and the file-based state are built for that. The backend pool
-(`MEDMCP_STACK_POOL`) would not help: it evicts a backend after its idle TTL (120 s
-by default) whenever no tool call is in flight, and a background job is not one.
+**Limit:** the job runs inside the stack container, and the core (0.7.4) runs stack
+containers through its backend pool, which is always on when the agent is isolated
+(both compose files set that). The pool removes a stack container when no tool call
+is in flight and it has been idle for its TTL (120 s by default), at once when
+another GPU stack needs the single warm GPU slot, and when the core restarts or is
+updated. A background job is not a tool call. Measured with the core's `BackendPool`
+and its defaults: the container, and the training in it, were gone 126 s after the
+last tool call. **A training started with `start_training` therefore only runs while
+the stack keeps being called** (e.g. `training_status` about once a minute) — enough
+for a test run of a few epochs, not for a real training. It can always be resumed.
+
+### Long trainings
+
+Until the core runs jobs itself, a training of hours or days is started on the
+server as its own container, with the core's hardening flags and the workspace
+mounted at its own path:
+
+```bash
+WS=/path/to/workspace     # MEDMCP_WORKSPACE of the instance
+docker run -d --name nnunet-train-d4-f0 \
+  --network none --cap-drop ALL --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges --pids-limit 5120 --shm-size 8g \
+  --device nvidia.com/gpu=all -v "$WS:$WS" ghcr.io/medmcp/nnunet:main \
+  medmcp-nnunet-job train --dataset 4 --configuration 3d_fullres --fold 0 [--num-epochs N] [--continue]
+```
+
+Dataset creation and `plan_and_preprocess` are done from the chat first. The job
+writes the same state files as one started by `start_training`, so
+`training_status`, `stop_training`, `list_models`, `predict` and `export_model` work
+on it from any chat (checked: status, the one-training-at-a-time guard, and a stop
+from another container within 10 s). The output goes to the job log
+(`<nnunet_dir>/jobs/<job_id>/job.log`), not to `docker logs`. After a
+reboot or `docker stop`, run the command again with `--continue` (or
+`resume_training` for a short remainder). Remove the finished container with
+`docker rm`. Lifting the limit properly needs the core to start this container
+itself (`docker run -d` of this image, running `medmcp-nnunet-job`); the job
+entrypoint and the file-based state are built for that.
 
 ### Where nnU-Net's data lives
 
@@ -74,9 +103,34 @@ into a stack container). Override per call with `nnunet_dir`, or set
 `MEDMCP_NNUNET_DIR`; on a host-native install an existing `nnUNet_raw` /
 `nnUNet_preprocessed` / `nnUNet_results` environment is used as is.
 
-There is no model download: the stack runs with `--network none`. Existing models
-are nnU-Net results folders in the workspace or zips exported with
-`nnUNetv2_export_model_to_zip` / `export_model`, installed with `install_model`.
+### Models from elsewhere
+
+There is no model download: the stack runs with `--network none`. A trained model
+from elsewhere (Zenodo, a colleague, another machine) is put into the workspace as a
+file and loaded with `install_model`:
+
+| What the user has | Loads? |
+|---|---|
+| nnU-Net v2 export zip (`nnUNetv2_export_model_to_zip`, `export_model`) | yes |
+| `DatasetXXX_Name/<trainer>__<plans>__<cfg>/…` as zip, `.tar(.gz)` or folder, also wrapped in further folders (`nnUNet_results/…`) | yes |
+| a single `<trainer>__<plans>__<cfg>/` model folder | yes; dataset name from `plans.json`, the archive name, or `dataset_name` |
+| one fold only / only `checkpoint_best.pth` | yes; `predict` then needs `checkpoint="checkpoint_best.pth"` and says so |
+| ResEnc or other plans | yes, the architecture is read from `plans.json` |
+| trainer class that nnU-Net does not ship | yes when it changes only the training: the network is built with the base trainer and the weights are loaded strictly, so a trainer that changes the network fails with a clear message instead of predicting wrongly. The trainer's own Python file is never executed |
+| nnU-Net v1 (`TaskXXX_…`, `*.model`, `plans.pkl`) | no; the error says so and why |
+| a lone `.pth`, a truncated download, an archive with links or `..` paths | no; each with its own message |
+
+`install_model` returns what the user has to know before predicting: the input
+channels in order with their normalisation, the spacing the model works at, the
+label legend, the licence and description if `dataset.json` states them, and notes
+(custom trainer, no final checkpoint). `predict` checks the number of files per
+case, repeats which file was used as which channel, and warns when file names
+contradict the order; it cannot recognise a wrong sequence from the image itself.
+
+nnU-Net checkpoints are Python pickles and nnU-Net loads them with
+`weights_only=False`: **loading a model runs whatever code its checkpoint contains**,
+inside the stack container (no network, no capabilities, but the workspace is
+mounted read-write). Only models from a trusted source belong in the workspace.
 
 ### Shared memory (`/dev/shm`)
 

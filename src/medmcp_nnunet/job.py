@@ -6,7 +6,7 @@ nnU-Net's results to files under the workspace, and can therefore be launched by
 anything that runs the stack image with the workspace mounted --
 
 - today: ``start_training`` spawns it as a detached process inside the stack
-  container (so it ends when that container ends, i.e. with the chat session);
+  container (so it ends when the core removes that container: idle, or restart);
 - later: a core-managed job container running the same image, e.g.
   ``docker run -d ... ghcr.io/medmcp/nnunet medmcp-nnunet-job train --dataset 4 ...``.
 

@@ -71,7 +71,7 @@ ENV PATH=/app/.venv/bin:$PATH \
 #   docker run ... <image>                                 -> stdio MCP server (what the core runs)
 #   docker run ... <image> medmcp-nnunet-job train --dataset 4 --configuration 2d --fold 0
 # Everything in a container ends when its main process exits; the core runs the
-# server with `docker run --rm -i`, so a training started from the MCP server lives
-# exactly as long as that container (one per chat session).
+# server with `docker run --rm -i` and removes the container when it is idle, so a
+# training started from the MCP server lives only while the stack is being called.
 ENTRYPOINT ["tini", "--"]
 CMD ["medmcp-nnunet"]

@@ -6,8 +6,8 @@ two additions nnU-Net's CLI does not offer:
 - ``save_every`` is set from the request. nnU-Net writes ``checkpoint_latest.pth``
   only every 50 epochs (and ``checkpoint_best.pth`` whenever the EMA pseudo-Dice
   improves), so a job interrupted at epoch 49 would resume from epoch 0 or from an
-  older "best". Resuming is the normal case here -- the stack container dies with
-  the chat session -- so checkpoints are written more often.
+  older "best". Resuming is the normal case here -- the stack container is removed
+  when idle -- so checkpoints are written more often.
 - Batches from the data-augmentation workers travel through ``/dev/shm`` (torch
   backs multiprocessing queues with shared memory), and docker's default is 64 MB.
   When the queues of nnU-Net's default worker count do not fit, the batches go
