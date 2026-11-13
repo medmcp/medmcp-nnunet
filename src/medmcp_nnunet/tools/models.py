@@ -4,12 +4,19 @@ A trained model is nnU-Net's results folder
 ``<results>/DatasetXXX_Name/<trainer>__<plans>__<configuration>/`` holding
 ``plans.json``, ``dataset.json`` and one ``fold_N/`` per trained fold with its
 checkpoints. There is no model zoo to download from (the stack runs offline);
-models come from training here or from a zip made by ``nnUNetv2_export_model_to_zip``
-/ :func:`export_model`, installed with :func:`install_model`.
+models come from training here, or from elsewhere as a file the user already has in
+the workspace -- an nnU-Net export zip, a zipped or tarred results folder, or the
+folder itself -- installed with :func:`install_model`.
 """
 
+import contextlib
+import functools
+import importlib.util
 import json
+import re
 import shutil
+import tarfile
+import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -23,7 +30,7 @@ from medmcp_nnunet.tools._paths import (
     model_folder_name,
     resolve_dirs,
 )
-from medmcp_nnunet.tools._proc import run_runner
+from medmcp_nnunet.tools._proc import SMAUGLAB_TRAINER, run_runner
 
 JsonDict = dict[str, Any]
 
@@ -43,6 +50,7 @@ class InstallResult(TypedDict):
 
     installed: list[dict[str, Any]]
     results_dir: str
+    source: str
     _render: str
 
 
@@ -54,11 +62,80 @@ def _read_json(path: Path) -> JsonDict:
         return {}
 
 
+_TRAINER_FILES = ("training/nnUNetTrainer",)
+
+
+@functools.lru_cache(maxsize=256)
+def trainer_in_nnunet(trainer: str) -> bool | None:
+    """Whether nnU-Net itself ships a trainer class of this name.
+
+    Decided by scanning nnU-Net's trainer sources for ``class <trainer>(`` -- the
+    server process never imports nnU-Net (see :mod:`medmcp_nnunet.tools._proc`).
+    ``None`` when nnU-Net's sources cannot be located.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", trainer):
+        return False
+    spec = importlib.util.find_spec("nnunetv2")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    pattern = re.compile(rf"^class {re.escape(trainer)}\b", re.M)
+    for base in spec.submodule_search_locations:
+        for sub in _TRAINER_FILES:
+            for py in sorted((Path(base) / sub).rglob("*.py")):
+                with contextlib.suppress(OSError):
+                    if pattern.search(py.read_text(errors="replace")):
+                        return True
+    return False
+
+
+def _expected_input(plans: JsonDict, config: str, channels: list[str]) -> JsonDict:
+    """What the model was trained on, as far as plans.json records it."""
+    configs: JsonDict = dict(plans.get("configurations", {}))
+    cfg: JsonDict = dict(configs.get(config, {}))
+    parent = cfg.get("inherits_from")
+    if parent:
+        cfg = {**dict(configs.get(str(parent), {})), **cfg}
+    norms: list[Any] = list(cfg.get("normalization_schemes", []))
+    spacing: list[float] = [float(x) for x in cfg.get("spacing", [])]
+    # plans.json stores the spacing in nnU-Net's internal axis order: the reader's
+    # (z, y, x) permuted by transpose_forward. Undo both to report x, y, z.
+    forward: list[int] = [int(i) for i in plans.get("transpose_forward", [])]
+    spacing_xyz: list[float] | None = None
+    if len(spacing) == 3 and sorted(forward) == [0, 1, 2]:
+        zyx = [0.0, 0.0, 0.0]
+        for i, axis in enumerate(forward):
+            zyx[axis] = spacing[i]
+        spacing_xyz = [round(v, 4) for v in reversed(zyx)]
+    elif len(spacing) == 2:
+        spacing_xyz = [round(v, 4) for v in reversed(spacing)]
+    return {
+        "channels": [
+            {
+                "index": i,
+                "name": name,
+                "normalization": str(norms[i]) if i < len(norms) else None,
+            }
+            for i, name in enumerate(channels)
+        ],
+        "spacing_xyz_mm": spacing_xyz,
+        "patch_size": cfg.get("patch_size"),
+    }
+
+
 def describe_model(model_dir: Path) -> JsonDict:
-    """Summarise one trained-model folder (dataset, trainer, folds, checkpoints...)."""
+    """Summarise one trained-model folder: what it is, and what it expects as input.
+
+    Besides dataset/trainer/plans/configuration and the folds, this reports what a
+    user of a model from elsewhere has to know before predicting: the input
+    channels in order with their normalisation, the spacing images are resampled
+    to, the label legend, the licence/description if dataset.json states one, and
+    ``notes`` on anything that needs attention (custom trainer class, no finished
+    fold).
+    """
     parts = model_dir.name.split("__")
     trainer, plans, config = parts if len(parts) == 3 else ("?", "?", "?")
     ds: JsonDict = _read_json(model_dir / "dataset.json")
+    plans_json: JsonDict = _read_json(model_dir / "plans.json")
     labels: JsonDict = dict(ds.get("labels", {}))
     channels: JsonDict = dict(ds.get("channel_names", ds.get("modality", {})))
     folds: list[JsonDict] = []
@@ -77,19 +154,55 @@ def describe_model(model_dir: Path) -> JsonDict:
                 "complete": (fdir / "checkpoint_final.pth").is_file(),
             }
         )
-    return {
+    channel_names = (
+        [str(channels[k]) for k in sorted(channels, key=lambda x: int(x))]
+        if all(str(k).isdigit() for k in channels)
+        else [str(v) for v in channels.values()]
+    )
+    notes: list[str] = []
+    known = trainer_in_nnunet(trainer) if trainer != "?" else None
+    if known is False and trainer != SMAUGLAB_TRAINER:
+        notes.append(
+            f"Trainer class {trainer!r} is not part of nnU-Net. predict builds the network "
+            "with nnU-Net's standard trainer instead, which is correct when the custom "
+            "trainer only changes the training (epochs, loss, augmentation, mirroring) and "
+            "fails with a weights mismatch when it changes the network."
+        )
+    with_ckpt = [f for f in folds if f["checkpoints"]]
+    if not with_ckpt:
+        notes.append("No fold has a checkpoint; this model cannot predict.")
+    elif not any(f["complete"] for f in folds):
+        available = sorted({c for f in with_ckpt for c in f["checkpoints"]})
+        notes.append(
+            "No fold has checkpoint_final.pth (training unfinished, or only the best "
+            f"checkpoint was shared); predict needs checkpoint={available[0]!r}."
+        )
+    info: JsonDict = {
         "dataset": model_dir.parent.name,
         "trainer": trainer,
         "plans": plans,
         "configuration": config,
         "model_dir": str(model_dir),
-        "channel_names": [str(channels[k]) for k in sorted(channels, key=lambda x: int(x))]
-        if all(str(k).isdigit() for k in channels)
-        else list(channels.values()),
+        "channel_names": channel_names,
         "labels": {str(k): v for k, v in labels.items()},
         "file_ending": ds.get("file_ending"),
         "folds": folds,
+        "expected_input": _expected_input(plans_json, config, channel_names),
+        "notes": notes,
     }
+    for key, names in (
+        ("licence", ("licence", "license")),
+        ("description", ("description",)),
+        ("reference", ("reference",)),
+    ):
+        # "-" and the like are placeholders, not a statement.
+        value = next(
+            (ds[n] for n in names if isinstance(ds.get(n), str) and re.search(r"\w", ds[n])),
+            None,
+        )
+        if value is not None:
+            info[key] = str(value).strip()[:500]
+    return info
 
 
 def find_models(dirs: NnunetDirs, dataset: str | None = None) -> list[JsonDict]:
@@ -111,7 +224,7 @@ def find_models(dirs: NnunetDirs, dataset: str | None = None) -> list[JsonDict]:
 def resolve_model_dir(
     dirs: NnunetDirs | None,
     model_dir: Path | None,
-    dataset: str | None,
+    dataset: str | int | None,
     configuration: str,
     trainer: str,
     plans: str,
@@ -144,7 +257,7 @@ def resolve_model_dir(
     return path
 
 
-def list_models(dataset: str | None = None, nnunet_dir: Path | None = None) -> dict[str, Any]:
+def list_models(dataset: str | int | None = None, nnunet_dir: Path | None = None) -> dict[str, Any]:
     """List trained nnU-Net models and datasets in the workspace's nnU-Net folders.
 
     Scans ``<nnunet_dir>/results`` for trained models -- dataset, trainer, plans,
@@ -209,11 +322,11 @@ def list_models(dataset: str | None = None, nnunet_dir: Path | None = None) -> d
 
 def export_model(
     model_dir: Path | None = None,
-    dataset: str | None = None,
+    dataset: str | int | None = None,
     configuration: str = "3d_fullres",
     trainer: str = "nnUNetTrainer",
     plans: str = "nnUNetPlans",
-    folds: list[str] | None = None,
+    folds: list[str | int] | None = None,
     output_path: Path | None = None,
     include_best_checkpoint: bool = False,
     nnunet_dir: Path | None = None,
@@ -298,72 +411,299 @@ def _member_ok(name: str) -> bool:
     return not p.is_absolute() and ".." not in p.parts and "\\" not in name
 
 
-def install_model(
-    zip_path: Path, overwrite: bool = False, nnunet_dir: Path | None = None
-) -> InstallResult:
-    """Install a trained nnU-Net model from a zip into the workspace's results folder.
+_TAR_ENDINGS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+# macOS archive litter, never part of a model.
+_JUNK_PARTS = frozenset({"__MACOSX", ".DS_Store"})
+_MODEL_NAME_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_]*?)__([A-Za-z][A-Za-z0-9_.]*?)__"
+    r"(3d_cascade_fullres|3d_fullres|3d_lowres|2d)"
+)
+_DATASET_IN_NAME_RE = re.compile(r"Dataset\d{3}_[A-Za-z0-9][A-Za-z0-9_\-]*?(?=\.|__|$)")
+_V1_TASK_RE = re.compile(r"^Task\d{3}_")
+# How deep below the given folder / archive root a model folder may sit, e.g.
+# <wrapper>/nnUNet_results/DatasetXXX_Name/<trainer>__<plans>__<cfg>.
+_MAX_DEPTH = 5
 
-    Accepts zips made by ``nnUNetv2_export_model_to_zip`` / export_model (paths
-    relative to nnU-Net's results folder: ``DatasetXXX_Name/<trainer>__<plans>__<cfg>/
-    ...``). Equivalent to ``nnUNetv2_install_pretrained_model_from_zip``, with the
-    archive checked first: every entry must stay inside the results folder, and an
-    existing model is not replaced unless ``overwrite``. Using weights is subject to
-    the license of the data they were trained on.
+_V1_MESSAGE = (
+    "This is an nnU-Net v1 model ({sign}). This stack runs nnU-Net v2, which cannot load "
+    "v1 checkpoints (different checkpoint and plans format), and there is no converter. "
+    "Look for an nnU-Net v2 release of the model, or retrain it with v2 from the "
+    "original data."
+)
+
+
+def _is_junk(parts: tuple[str, ...]) -> bool:
+    return any(part in _JUNK_PARTS or part.startswith("._") for part in parts)
+
+
+def _v1_sign(names: list[str]) -> str | None:
+    """Evidence that a file listing is an nnU-Net v1 model, or None."""
+    for n in names:
+        parts = PurePosixPath(n).parts
+        if n.endswith((".model", ".model.pkl")) or (parts and parts[-1] == "plans.pkl"):
+            return f"contains {parts[-1]}"
+        task = next((part for part in parts if _V1_TASK_RE.match(part)), None)
+        if task is not None:
+            return f"{task} uses v1's TaskXXX naming"
+    return None
+
+
+def _model_dirs(root: Path) -> list[Path]:
+    """Folders under ``root`` (itself included) that hold plans.json + dataset.json."""
+    found: list[Path] = []
+
+    def walk(d: Path, depth: int) -> None:
+        if (d / "plans.json").is_file() and (d / "dataset.json").is_file():
+            found.append(d)
+            return
+        if depth >= _MAX_DEPTH:
+            return
+        for child in sorted(d.iterdir()):
+            if child.is_dir() and not child.is_symlink() and not _is_junk((child.name,)):
+                walk(child, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def _listing(root: Path, limit: int = 2000) -> list[str]:
+    names: list[str] = []
+    for f in root.rglob("*"):
+        names.append(f.relative_to(root).as_posix())
+        if len(names) >= limit:
+            break
+    return names
+
+
+def _target_names(mdir: Path, source_name: str, dataset_name: str | None) -> tuple[str, str]:
+    """``(DatasetXXX_Name, <trainer>__<plans>__<cfg>)`` to install ``mdir`` as.
+
+    The model folder keeps its name when it is nnU-Net's; otherwise the name is
+    looked for in the archive/folder name. The dataset comes from the parent
+    folder, else plans.json (``dataset_name``), else the archive/folder name, else
+    the ``dataset_name`` argument.
+
+    Raises:
+        ValueError: a name cannot be determined; the message says what to pass.
+    """
+    model = mdir.name if _MODEL_NAME_RE.fullmatch(mdir.name) else None
+    if model is None:
+        m = _MODEL_NAME_RE.search(source_name)
+        model = m.group(0) if m else None
+    if model is None:
+        raise ValueError(
+            f"Cannot tell which trainer/plans/configuration {mdir.name!r} was trained with: "
+            "the model folder must be named <trainer>__<plans>__<configuration> (e.g. "
+            "nnUNetTrainer__nnUNetPlans__3d_fullres), as in nnU-Net's results folder. "
+            "Rename the folder as stated on the model's download page and install again."
+        )
+    candidates = [mdir.parent.name, str(_read_json(mdir / "plans.json").get("dataset_name", ""))]
+    m = _DATASET_IN_NAME_RE.search(source_name)
+    if m:
+        candidates.append(m.group(0))
+    if dataset_name:
+        if not DATASET_RE.match(dataset_name):
+            raise ValueError(f"dataset_name must look like Dataset123_Name, got {dataset_name!r}")
+        candidates.insert(0, dataset_name)
+    dataset = next((c for c in candidates if DATASET_RE.match(c)), None)
+    if dataset is None:
+        raise ValueError(
+            f"Cannot tell which dataset the model in {mdir.name!r} belongs to (no "
+            "DatasetXXX_Name folder around it, none in plans.json). Pass dataset_name, "
+            "e.g. dataset_name='Dataset501_MyModel' (any unused three-digit id)."
+        )
+    return dataset, model
+
+
+def _refuse_non_model(source: str, names: list[str], found: list[Path]) -> None:
+    """Raise the most specific error for a listing that holds no usable v2 model."""
+    sign = _v1_sign([source, *(f"{source}/{n}" for n in names)])
+    if sign is not None:
+        raise ValueError(_V1_MESSAGE.format(sign=sign))
+    if found:
+        raise ValueError(
+            f"Found plans.json and dataset.json in {found[0].name!r} but no "
+            "fold_*/checkpoint_*.pth next to them: the weights are missing."
+        )
+    raise ValueError(
+        "Not an nnU-Net v2 model: no folder with plans.json, dataset.json and "
+        f"fold_*/checkpoint_*.pth found in {source} (looked {_MAX_DEPTH} levels deep)."
+    )
+
+
+def _check_listing(source: str, names: list[str]) -> None:
+    """Refuse an archive that cannot hold a v2 model before extracting any of it."""
+    files = {PurePosixPath(n).name for n in names}
+    if not {"plans.json", "dataset.json"} <= files or not any(n.endswith(".pth") for n in names):
+        _refuse_non_model(source, names, [])
+
+
+def _check_fits(total: int, free: int) -> None:
+    if total > free:
+        raise OSError(
+            f"Archive expands to {total / 2**30:.1f} GiB but only {free / 2**30:.1f} GiB is free"
+        )
+
+
+def _extract_archive(src: Path, staging: Path, free: int) -> None:
+    """Unpack a zip or tar into ``staging`` after checking every entry.
+
+    Raises:
+        ValueError: unsafe entry (absolute path, ``..``, a link or device in a tar).
+        OSError: the archive expands beyond the free space.
+    """
+    if src.name.lower().endswith(".zip"):
+        with zipfile.ZipFile(src) as zf:
+            infos = [i for i in zf.infolist() if not _is_junk(PurePosixPath(i.filename).parts)]
+            bad = [i.filename for i in infos if not _member_ok(i.filename)]
+            if bad:
+                raise ValueError(f"Refusing archive with unsafe paths: {bad[:5]}")
+            _check_listing(src.name, [i.filename for i in infos])
+            _check_fits(sum(i.file_size for i in infos), free)
+            zf.extractall(staging, members=infos)
+        return
+    with tarfile.open(src) as tf:
+        members = [m for m in tf.getmembers() if not _is_junk(PurePosixPath(m.name).parts)]
+        bad = [m.name for m in members if not _member_ok(m.name) or not (m.isfile() or m.isdir())]
+        if bad:
+            raise ValueError(
+                "Refusing archive with unsafe entries (paths outside it, links, devices): "
+                f"{bad[:5]}"
+            )
+        _check_listing(src.name, [m.name for m in members])
+        _check_fits(sum(m.size for m in members), free)
+        tf.extractall(staging, members=members, filter="data")
+
+
+def install_model(
+    model_path: Path,
+    overwrite: bool = False,
+    dataset_name: str | None = None,
+    nnunet_dir: Path | None = None,
+) -> InstallResult:
+    """Load an existing nnU-Net v2 model (zip, tar or folder) so predict can use it.
+
+    Use this for a trained model that comes from elsewhere -- downloaded from
+    Zenodo, sent by a colleague, copied from another machine -- and already lies in
+    the workspace. Accepted, as a ``.zip``, ``.tar``/``.tar.gz``/``.tgz`` or a plain
+    folder:
+
+    - nnU-Net's export zip (``nnUNetv2_export_model_to_zip`` / export_model);
+    - a results folder ``DatasetXXX_Name/<trainer>__<plans>__<cfg>/...``, also when
+      wrapped in further folders (``nnUNet_results/DatasetXXX_Name/...``);
+    - a single model folder ``<trainer>__<plans>__<cfg>/`` holding ``plans.json``,
+      ``dataset.json`` and ``fold_*/checkpoint_*.pth`` (the dataset name is then
+      read from plans.json, or pass ``dataset_name``).
+
+    One fold is enough, and so is ``checkpoint_best.pth`` alone (predict then needs
+    ``checkpoint="checkpoint_best.pth"``). nnU-Net **v1** models (``TaskXXX_...``,
+    ``*.model`` files) cannot be loaded. The archive is checked before anything is
+    written: every entry must stay inside it, and an installed model is not
+    replaced unless ``overwrite``. There is no download: the file must already be
+    in the workspace.
+
+    Only install models from a source the user trusts: nnU-Net checkpoints are
+    Python pickles, and loading one (at predict) can run code it contains.
+
+    The result describes each installed model -- input channels in order, the
+    spacing it works at, labels, licence if stated, and notes -- which the user
+    needs before running predict.
 
     Args:
-        zip_path: The model zip (inside the workspace).
+        model_path: The model zip / tar / folder (inside the workspace).
         overwrite: Replace model folders that already exist.
+        dataset_name: ``DatasetXXX_Name`` to install under; only needed when the
+            model does not say (the error asks for it).
         nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
 
     Returns:
         ``InstallResult`` listing the installed models (as list_models describes them).
+
+    Raises:
+        FileNotFoundError: ``model_path`` does not exist.
+        ValueError: not an nnU-Net v2 model (the message says what was found), an
+            unsafe archive, or a name that cannot be determined.
+        FileExistsError: already installed and ``overwrite`` is False.
     """
-    zp = Path(zip_path)
-    if not zp.is_file():
-        raise FileNotFoundError(f"Input not found: {zp}")
+    src = Path(model_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Input not found: {src}")
+    lower = src.name.lower()
+    is_archive = src.is_file() and lower.endswith((".zip", *_TAR_ENDINGS))
+    if src.is_file() and not is_archive:
+        hint = (
+            " A single .pth checkpoint is not enough: nnU-Net also needs the model "
+            "folder's plans.json and dataset.json."
+            if lower.endswith(".pth")
+            else ""
+        )
+        raise ValueError(f"{src.name} is neither a .zip / .tar(.gz) archive nor a folder.{hint}")
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
-    with zipfile.ZipFile(zp) as zf:
-        names = [i.filename for i in zf.infolist()]
-        bad = [n for n in names if not _member_ok(n)]
-        if bad:
-            raise ValueError(f"Refusing zip with unsafe paths: {bad[:5]}")
-        model_roots: set[tuple[str, str]] = set()
-        for n in names:
-            parts = PurePosixPath(n).parts
-            if not parts or not DATASET_RE.match(parts[0]):
+    t0 = time.monotonic()
+    staging: Path | None = None
+    try:
+        if is_archive:
+            staging = Path(tempfile.mkdtemp(prefix=".install_", dir=dirs.root))
+            try:
+                _extract_archive(src, staging, shutil.disk_usage(dirs.results).free)
+            except (zipfile.BadZipFile, tarfile.ReadError) as exc:
                 raise ValueError(
-                    f"Not an nnU-Net model zip: entry {n!r} is not under a DatasetXXX_Name folder"
-                )
-            if len(parts) >= 2 and parts[1].count("__") == 2:
-                model_roots.add((parts[0], parts[1]))
-        if not model_roots or not any(n.endswith(".pth") for n in names):
+                    f"{src.name} cannot be read as an archive ({exc}); the download may be "
+                    "incomplete."
+                ) from exc
+            root = staging
+        else:
+            root = src.resolve()
+        found = _model_dirs(root)
+        usable = [d for d in found if any(d.glob("fold_*/*.pth"))]
+        if not usable:
+            _refuse_non_model(src.name, _listing(root), found)
+        targets: list[tuple[Path, Path]] = []
+        for mdir in usable:
+            dataset, model = _target_names(mdir, src.name, dataset_name)
+            targets.append((mdir, dirs.results / dataset / model))
+        if len({t for _, t in targets}) != len(targets):
             raise ValueError(
-                "Not an nnU-Net model zip: no <trainer>__<plans>__<cfg> folder with checkpoints"
+                f"{src.name} holds several models that would install to the same folder; "
+                "install them one at a time."
             )
-        total = sum(i.file_size for i in zf.infolist())
-        free = shutil.disk_usage(dirs.results).free
-        if total > free:
-            raise OSError(
-                f"Zip expands to {total / 2**30:.1f} GiB but only {free / 2**30:.1f} GiB is free"
-            )
-        existing = [dirs.results / d / m for d, m in model_roots if (dirs.results / d / m).exists()]
+        existing = [t for _, t in targets if t.exists()]
         if existing and not overwrite:
             raise FileExistsError(
                 f"Already installed: {[str(e) for e in existing]}; pass overwrite=True to replace."
             )
-        for e in existing:
-            shutil.rmtree(e)
-        t0 = time.monotonic()
-        zf.extractall(dirs.results)
-    installed = [describe_model(dirs.results / d / m) for d, m in sorted(model_roots)]
+        for mdir, target in targets:
+            if mdir.resolve() == target.resolve():
+                continue  # the folder already is in the results folder
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if staging is not None:
+                shutil.move(str(mdir), str(target))
+            else:
+                shutil.copytree(mdir, target)
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+    installed = [describe_model(t) for _, t in sorted(targets, key=lambda x: str(x[1]))]
     return {
         "installed": installed,
         "results_dir": str(dirs.results),
+        "source": str(src),
         "_render": (
-            "DISPLAY RULES:\nList each installed model: dataset, configuration, trainer, "
-            "folds, channel_names (the inputs predict expects, in order) and labels. "
+            "DISPLAY RULES:\nFor each installed model tell the user, in plain words:\n"
+            "- what it is: dataset, configuration, folds and checkpoints; description, "
+            "reference and licence if present (if no licence is stated, say that the "
+            "download page's licence applies);\n"
+            "- what it needs as input: expected_input.channels in order (name each image "
+            "type; predict takes them in exactly this order) and spacing_xyz_mm (other "
+            "resolutions are resampled automatically; orientation and field of view should "
+            "match what the model was trained on, which the files do not record);\n"
+            "- the label legend (labels: name -> value);\n"
+            "- every entry of notes, verbatim.\n"
             f"Installed in {time.monotonic() - t0:.0f}s.\n"
-            "NEXT ACTION: offer to run predict with it."
+            "NEXT ACTION: ask which images to segment; do not guess which of the user's "
+            "images matches which channel when it is not obvious from the file names -- ask."
         ),
     }
