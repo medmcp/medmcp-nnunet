@@ -1,9 +1,11 @@
 ---
 name: nnunet-training
 description: >
-  Train a new nnU-Net v2 segmentation model from the user's labelled images: build
-  the dataset, plan and preprocess, train in the background, follow progress,
-  stop/resume, and use the result. Sets expectations on time, GPU memory and folds.
+  Train a new segmentation model (nnU-Net v2) on the user's own labelled images --
+  "train a model on my data", "I have images with masks/annotations", "make my own
+  segmentation model", "fine-tune". Build the dataset, plan and preprocess, train
+  in the background, follow progress, stop/resume, and use the result. Sets
+  expectations on time, GPU memory, folds and how long a training can run.
 license: Apache-2.0
 compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnunet).
 ---
@@ -25,11 +27,17 @@ Tell the user, briefly, before the first tool call:
 - **GPU memory.** The default planner and ResEnc M target 8 GB of VRAM; ResEnc L
   24 GB, ResEnc XL 40 GB. Other GPU work (the local LLM,
   other stacks) competes for it. One training at a time.
-- **Session limit -- say this plainly.** Training runs in the background inside
-  this chat session's stack container. **It stops when the chat session ends, the
-  agent restarts, or MedMCP is updated.** Nothing is lost: checkpoints are saved
-  every few epochs and `resume_training(job_id)` continues from the latest one,
-  in this or a later session.
+- **How long a training can run -- say this plainly.** A training started from
+  the chat runs inside the nnU-Net tool container, and MedMCP removes that
+  container when it is idle: **about two minutes after the last nnU-Net tool call,
+  as soon as another GPU tool is used, or when MedMCP restarts.** So from the chat
+  only short test runs (`num_epochs` of a few) complete, and only while you keep
+  checking `training_status`. **A real training (hours to days) must be started by
+  the administrator as a detached job on the server** (the stack's README, "Long
+  trainings"); you can then follow it with `training_status` and stop it with
+  `stop_training` from any chat. Nothing is lost when a run is interrupted:
+  checkpoints are saved every few epochs and `resume_training(job_id)` continues
+  from the latest one.
 
 ## Workflow
 
@@ -47,15 +55,18 @@ Tell the user, briefly, before the first tool call:
    choice; `2d` is faster and suits 2D or very anisotropic data. Takes minutes to
    an hour or more for large datasets.
 4. **`start_training`** with dataset, configuration, fold (and `num_epochs` if the
-   user wants a short run). It returns a `job_id` at once. Repeat the
-   session-limit note from the result.
+   user wants a short run). It returns a `job_id` at once. Repeat the note from
+   the result about how long it keeps running. For a short test run, check
+   `training_status` about once a minute until it is done; otherwise the idle
+   container is removed and the run is interrupted.
 5. **Progress**: `training_status(job_id)` when the user asks -- epoch, losses,
    pseudo-Dice per class, ETA, and `progress.png` (open it in the viewer).
    Pseudo-Dice is computed on random validation patches during training: a trend,
    not the final score. The final validation Dice appears when the job is `done`.
-   Don't poll in a loop on your own.
+   For a long training running as a detached job, don't poll in a loop on your own.
 6. **Interrupted / stopped jobs**: `training_status` shows `interrupted` when the
-   session that ran it ended. Offer `resume_training(job_id)`. To stop on purpose:
+   container that ran it was removed. Offer `resume_training(job_id)` (for a long
+   training, say that it has to run as a detached job to get through). To stop on purpose:
    `stop_training(job_id)` (checkpoints are kept).
 7. **Done**: use the model with `predict` (see the `nnunet-inference` skill), and
    offer the remaining folds if only fold 0 was trained.

@@ -1,9 +1,11 @@
 ---
 name: nnunet-inference
 description: >
-  Segment images with an existing nnU-Net v2 model -- one trained in this workspace or
-  installed from an exported model zip. Covers finding the model, matching input
-  channels, running predict, and sharing models (export_model / install_model).
+  Segment images with an existing nnU-Net v2 model -- "segment with my nnU-Net
+  model", "I downloaded a model from Zenodo", "load this model zip/folder", "apply
+  the model we trained". Covers loading a model from elsewhere (install_model),
+  finding it (list_models), telling the user what inputs it expects, matching input
+  channels, running predict, and sharing models (export_model).
 license: Apache-2.0
 compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnunet).
 ---
@@ -12,12 +14,27 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
 
 ## Workflow
 
-1. **Find the model.** Call `list_models`. Each model is a dataset +
+1. **Find or load the model.** Call `list_models`. Each model is a dataset +
    configuration + trainer + plans, with per-fold checkpoints and validation Dice.
-   If nothing is listed, the user either has to train one (see the
-   `nnunet-training` skill) or install a zip they already have: `install_model`
-   with the zip's path inside the workspace. There is **no model download** -- the
-   stack runs offline, so pretrained models must arrive as a zip file.
+   - **The user has a model from elsewhere** (a zip, `.tar.gz` or folder they
+     downloaded, e.g. from Zenodo, or got from a colleague): call `install_model`
+     with its path inside the workspace. It accepts nnU-Net's export zip, a
+     `nnUNet_results/DatasetXXX_Name/...` folder (zipped or not), or a single
+     `<trainer>__<plans>__<configuration>` model folder; one fold or only
+     `checkpoint_best.pth` is fine. If it refuses, give the user its message: it
+     says what is wrong (an nnU-Net **v1** model cannot be used at all; a lone
+     `.pth` file is not enough; a broken download must be repeated).
+   - **The user only knows a name, DOI or URL**: there is **no download from the
+     chat** -- the tools run without network access. Ask the user (or the
+     administrator) to download the model file in a browser and put it into the
+     workspace, then use `install_model`. Do not invent a path.
+   - Nothing there and nothing to load: the user has to train one (see the
+     `nnunet-training` skill).
+   **After loading, tell the user what the model expects** (from the result's
+   `expected_input`, `labels`, `licence`, `notes`): the input images in order, the
+   spacing it works at, what each label value means, and the licence. If the
+   licence is not in the files, say that the terms of the download page apply.
+   Only load models from a source the user trusts.
 2. **Match the inputs to the model's channels.** `list_models` shows each
    model's `channel_names` in order (e.g. `["T1", "FLAIR"]`). Every case passed to
    `predict` must provide exactly those images, in that order, as a list per case:
@@ -29,9 +46,14 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    `configuration` + `trainer` + `plans`. Default: all folds with
    `checkpoint_final.pth`, ensembled. For a model that is still training (or was
    stopped), pass `checkpoint="checkpoint_best.pth"` and say the result comes from
-   an unfinished model. Outputs go next to the input unless `output_dir` is given.
-4. **Report** per the tool's `_render` and offer to open the segmentation over
-   the image in the viewer.
+   an unfinished model; a downloaded model that ships only `checkpoint_best.pth`
+   needs the same argument. Outputs go next to the input unless `output_dir` is
+   given.
+4. **Report** per the tool's `_render`: say which file was used as which input
+   channel (`channel_assignment`) and show any `warnings` -- the model cannot
+   tell a T1 from a FLAIR, so a mix-up gives a wrong segmentation without an
+   error, and the user is the only check. Offer to open the segmentation over the
+   image in the viewer.
 
 ## Gotchas
 

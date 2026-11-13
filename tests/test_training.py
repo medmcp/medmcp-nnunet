@@ -94,7 +94,7 @@ def test_start_training_launches_detached_job(
     assert p.kw["stdin"] is training.subprocess.DEVNULL
     assert p.kw["env"]["nnUNet_results"] == str(dirs.results)
     assert r["job_id"] == JOB and r["status"] == "running"
-    assert "stops if the chat session ends" in r["note"]
+    assert "about two minutes after the last nnU-Net tool call" in r["note"]
     assert "resume_training" in r["_render"]
 
 

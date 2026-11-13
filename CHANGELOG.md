@@ -16,9 +16,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Background training through the standalone `medmcp-nnunet-job` entrypoint. Job
   state, heartbeat and log live in the workspace (`<nnunet_dir>/jobs/<job_id>/`), so
   status works from any container and a job whose container ended is reported as
-  interrupted and resumable. Training currently stops when the chat session ends
-  (the stack container goes with it); `resume_training` continues from the latest
-  checkpoint, written every 5 epochs instead of nnU-Net's 50.
+  interrupted and resumable. A training started from the chat stops when the core
+  removes the idle stack container (120 s after the last tool call with the core's
+  backend pool); `resume_training` continues from the latest checkpoint, written
+  every 5 epochs instead of nnU-Net's 50. Long trainings run as a detached
+  `medmcp-nnunet-job` container (README, "Long trainings").
+- `install_model` loads models from elsewhere in the layouts they are shared in:
+  export zips, zipped / tarred / plain results folders (also wrapped in further
+  folders), single model folders, one fold or only `checkpoint_best.pth`. nnU-Net
+  v1 models, lone checkpoints and broken downloads are refused with a specific
+  message. Its argument is `model_path` (was `zip_path`).
+- Model descriptions (`list_models`, `install_model`) carry `expected_input`
+  (channels in order with normalisation, spacing in x/y/z, patch size), the
+  licence / description / reference from `dataset.json`, and `notes`.
+- `predict` loads models whose trainer class is not installed (the network is built
+  with nnU-Net's base trainer, weights loaded strictly), reports which file was
+  used as which channel (`channel_assignment`), warns when file names contradict
+  the channel order, and names the checkpoint that exists when
+  `checkpoint_final.pth` does not.
+- Dataset ids and folds are accepted as integers as well as strings.
 - nnU-Net's folders default to `<workspace>/nnunet/{raw,preprocessed,results}`,
   found from the container's workspace mount; `nnunet_dir` overrides per call.
 - Skills `nnunet-inference` and `nnunet-training`.
