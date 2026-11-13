@@ -52,12 +52,23 @@ def _checkpoint_files(req: JsonDict) -> list[Path]:
     return [mdir / f"fold_{f}" / req["checkpoint"] for f in folds]
 
 
-def _find_trainer_without_smauglab() -> None:
-    """Let SmaugLab-trained models predict where SmaugLab is not installed.
+# Trainer classes that were not found and replaced by nnU-Net's base trainer.
+_FALLBACKS: list[str] = []
 
-    nnU-Net builds the network through the trainer class named in the checkpoint.
-    SmaugLab's trainer changes augmentation only, not ``build_network_architecture``,
-    so nnU-Net's base trainer builds the identical network.
+
+def _find_unknown_trainers() -> None:
+    """Let models trained with a trainer class that is not installed here predict.
+
+    nnU-Net builds the network through the trainer class named in the checkpoint,
+    and fails when it cannot find it: SmaugLab's trainer where SmaugLab is not
+    installed, TotalSegmentator's ``nnUNetTrainer_4000epochs_NoMirroring``, any
+    third-party trainer of a model downloaded from elsewhere. Almost all of them
+    change the training only (epochs, loss, augmentation), not
+    ``build_network_architecture``; the architecture itself is in plans.json. So an
+    unknown trainer falls back to nnU-Net's base trainer. If the custom trainer did
+    change the network, ``load_state_dict`` (strict) fails on the first missing or
+    unexpected weight instead of predicting with a wrong network. The trainer's own
+    source is never imported: it would be code from the model's author.
     """
     import nnunetv2.inference.predict_from_raw_data as upstream
     from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
@@ -68,11 +79,14 @@ def _find_trainer_without_smauglab() -> None:
 
     def lookup(name: str):
         try:
-            return find(name)
+            found = find(name)
         except RuntimeError:
-            if name == SMAUGLAB_TRAINER:
-                return nnUNetTrainer
-            raise
+            found = None
+        if found is None:
+            if name != SMAUGLAB_TRAINER:
+                _FALLBACKS.append(name)
+            return nnUNetTrainer
+        return found
 
     lookup._medmcp = True
     upstream.recursive_find_trainer_class_by_name = lookup
@@ -107,12 +121,26 @@ def _predictor(req: JsonDict, device: str):
             allow_tqdm=False,
         )
         folds = req["folds"]
-        _find_trainer_without_smauglab()
-        pred.initialize_from_trained_model_folder(
-            req["model_dir"],
-            use_folds=None if folds is None else tuple(f if f == "all" else int(f) for f in folds),
-            checkpoint_name=req["checkpoint"],
-        )
+        _find_unknown_trainers()
+        del _FALLBACKS[:]
+        try:
+            pred.initialize_from_trained_model_folder(
+                req["model_dir"],
+                use_folds=None
+                if folds is None
+                else tuple(f if f == "all" else int(f) for f in folds),
+                checkpoint_name=req["checkpoint"],
+            )
+        except RuntimeError as exc:
+            if _FALLBACKS and "state_dict" in str(exc):
+                raise RuntimeError(
+                    f"This model was trained with the custom trainer class {_FALLBACKS[0]!r}, "
+                    "which is not installed and builds a different network than nnU-Net's "
+                    "standard trainer, so its weights cannot be loaded here. It needs the "
+                    "software it was published with."
+                ) from exc
+            raise
+        pred.medmcp_trainer_fallback = _FALLBACKS[0] if _FALLBACKS else None
         _CACHE.update(key=key, predictor=pred)
     pred.tile_step_size = float(req["tile_step_size"])
     pred.use_mirroring = bool(req["use_mirroring"])
@@ -164,6 +192,7 @@ def _predict(req: JsonDict) -> JsonDict:
         "device": device,
         "num_folds": len(pred.list_of_parameters),
         "model_reused": reused,
+        "trainer_fallback": getattr(pred, "medmcp_trainer_fallback", None),
         # Per case: "gpu", "chunked:<n>" or "cpu" (where the logits were accumulated),
         # and where resampling + argmax ran.
         "accumulation": plans,

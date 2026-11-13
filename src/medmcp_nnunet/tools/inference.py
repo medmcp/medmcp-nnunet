@@ -1,5 +1,6 @@
 """Segment images with a trained nnU-Net model."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -29,17 +30,52 @@ class PredictResult(TypedDict):
     model_reused: bool
     accumulation: list[str]
     export_device: list[str]
+    channel_assignment: list[dict[str, str]]
+    expected_input: dict[str, Any]
+    warnings: list[str]
     _render: str
+
+
+def _name_tokens(text: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", text.lower()) if t}
+
+
+def channel_warnings(channels: list[str], cases: list[list[str]]) -> list[str]:
+    """Warn when file names suggest the channels were passed in the wrong order.
+
+    nnU-Net cannot tell a T1 from a FLAIR: it takes the files in the order given.
+    The only evidence available here is the file name, so this flags a file whose
+    name carries *another* channel's name but not its own (e.g. ``s1_FLAIR.nii.gz``
+    passed as channel ``T1`` of a T1 + FLAIR model). Silent when names say nothing.
+    """
+    out: list[str] = []
+    tokens = [_name_tokens(c) for c in channels]
+    for i, case in enumerate(cases):
+        for ch, path in enumerate(case):
+            name = _name_tokens(Path(path).name)
+            if not tokens[ch] or tokens[ch] <= name:
+                continue
+            other = [
+                channels[o]
+                for o in range(len(channels))
+                if o != ch and tokens[o] and tokens[o] <= name and not tokens[o] <= tokens[ch]
+            ]
+            if other:
+                out.append(
+                    f"case {i}: {Path(path).name} was given as channel {ch} "
+                    f"({channels[ch]!r}) but its name suggests {other[0]!r}; check the order."
+                )
+    return out
 
 
 def predict(
     images: list[list[str] | str],
     model_dir: Path | None = None,
-    dataset: str | None = None,
+    dataset: str | int | None = None,
     configuration: str = "3d_fullres",
     trainer: str = "nnUNetTrainer",
     plans: str = "nnUNetPlans",
-    folds: list[str] | None = None,
+    folds: list[str | int] | None = None,
     checkpoint: Checkpoint = "checkpoint_final.pth",
     output_dir: Path | None = None,
     device: Device = "auto",
@@ -50,8 +86,13 @@ def predict(
 ) -> PredictResult:
     """Segment one or more cases with a trained nnU-Net model.
 
-    Each case is the list of its input channel files in the order the model was
-    trained with (its ``channel_names``; list_models shows them). No renaming to
+    Use this to run an existing model -- trained here, or loaded with install_model
+    -- on new images. Each case is the list of its input channel files in the order
+    the model was trained with (its ``channel_names``; list_models shows them): the
+    model cannot tell image types apart, so a wrong order or a wrong sequence gives
+    a wrong segmentation without any error. Only the number of files per case is
+    checked; the result repeats which file was used as which channel
+    (``channel_assignment``) and warns when file names contradict it. No renaming to
     nnU-Net's ``_0000`` convention is needed. The segmentation is written as
     ``<output_dir>/<first-channel stem>_<Dataset>_seg<ending>`` with the model's file
     format, in the input's geometry. With several folds the softmax outputs are
@@ -125,9 +166,14 @@ def predict(
     ckpt_folds = [f["fold"] for f in info["folds"] if checkpoint in f["checkpoints"]]
     use_folds = [str(f) for f in folds] if folds else ckpt_folds
     if not use_folds:
-        raise FileNotFoundError(
-            f"No fold in {mdir} has {checkpoint}; trained folds: {info['folds']}"
+        others = sorted({c for f in info["folds"] for c in f["checkpoints"]})
+        hint = (
+            f" It has {', '.join(others)}: pass checkpoint={others[0]!r} to predict with "
+            "that (say that it is not a final checkpoint)."
+            if others
+            else " It has no checkpoints at all."
         )
+        raise FileNotFoundError(f"No fold in {mdir} has {checkpoint}.{hint}")
     missing = [f for f in use_folds if f not in ckpt_folds]
     if missing:
         raise FileNotFoundError(f"Fold(s) {missing} have no {checkpoint} in {mdir}")
@@ -171,6 +217,20 @@ def predict(
             "\nSome images did not fit on the GPU even in chunks and were accumulated on "
             "the CPU (slow); say so."
         )
+    warnings = channel_warnings(channels, cases)
+    fallback = result.get("trainer_fallback")
+    if fallback:
+        warnings.append(
+            f"The model's trainer class {fallback!r} is not installed; the network was "
+            "built with nnU-Net's standard trainer and the weights loaded without mismatch."
+        )
+    assignment = [{name: path for name, path in zip(channels, case, strict=True)} for case in cases]
+    warn_rule = (
+        "\nShow every entry of warnings and ask the user to confirm the inputs before "
+        "relying on the result."
+        if warnings
+        else ""
+    )
     return {
         "outputs": written,
         "inputs": cases,
@@ -187,10 +247,15 @@ def predict(
         "model_reused": bool(result.get("model_reused", False)),
         "accumulation": accumulation,
         "export_device": [str(e) for e in result.get("export_device", [])],
+        "channel_assignment": assignment,
+        "expected_input": dict(info["expected_input"]),
+        "warnings": warnings,
         "_render": (
             "DISPLAY RULES:\nReport each output path, the model (dataset, configuration, "
             "folds, checkpoint), the device and predict_sec. Show the label legend "
             f"(labels: name -> value).{cpu_note}\n"
+            "State which image was used as which input channel (channel_assignment), so "
+            f"the user can see a mix-up.{warn_rule}\n"
             "NEXT ACTION: offer to open the segmentation over the input in the viewer. The "
             "tool already verified the files exist; do not recheck."
         ),

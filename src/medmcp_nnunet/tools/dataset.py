@@ -272,7 +272,7 @@ def _summarise_plans(plans_file: Path) -> dict[str, dict[str, Any]]:
 
 
 def plan_and_preprocess(
-    dataset: str,
+    dataset: str | int,
     configurations: list[str] | None = None,
     planner: Planner = "ExperimentPlanner",
     verify_dataset_integrity: bool = True,
