@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `create_dataset(source_dir=…)`: a folder with `imagesTr/` and `labelsTr/` (Decathlon or
+  nnU-Net raw layout) is paired by file name, with channel and label names from its
+  `dataset.json`. No file lists to build.
 - Initial nnU-Net v2 stack (nnunetv2 2.8.1, torch 2.7.1+cu128).
   Inference on existing models: `list_models`, `predict`, `install_model`,
   `export_model`. Training: `create_dataset`, `plan_and_preprocess`,

@@ -55,11 +55,16 @@ Tell the user, briefly, before the first tool call:
    FLAIR for every subject) and a label map of the same shape, with integer values
    0..N where 0 is background. Different contrasts are separate channels, never
    alternative inputs. At least ~20 labelled cases; more is better.
-2. **`create_dataset`** with `images` (per case, the list of channel files in a
-   fixed order), `labels`, `channel_names` (name a CT channel exactly `"CT"` so it
-   gets CT normalisation) and `label_names` (index = label value, starting with
-   `"background"`). Choose a `dataset_id` not used yet (list_models shows the used
-   ones). If it returns errors, show them and ask -- nothing was written.
+2. **`create_dataset`**. If the data folder has `imagesTr/` and `labelsTr/`
+   (Medical Segmentation Decathlon, nnU-Net raw data, most public datasets), pass
+   only `source_dir=<that folder>`: the cases are paired by file name and the
+   channel and label names come from its `dataset.json`. Otherwise pass `images`
+   (per case, the list of channel files in a fixed order) and `labels`. Never
+   write a script to build these lists; if the files cannot be paired, ask the
+   user. Name a CT channel exactly `"CT"` so it gets CT normalisation;
+   `label_names` start with `"background"` (index = label value). Choose a
+   `dataset_id` not used yet (list_models shows the used ones). If it returns
+   errors, show them and ask -- nothing was written.
 3. **`plan_and_preprocess`** (keeps `verify_dataset_integrity=True`). Default
    configurations `["2d", "3d_fullres"]`. For 3D data `3d_fullres` is the usual
    choice; `2d` is faster and suits 2D or very anisotropic data. Takes minutes to
