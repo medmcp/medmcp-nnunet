@@ -27,17 +27,27 @@ Tell the user, briefly, before the first tool call:
 - **GPU memory.** The default planner and ResEnc M target 8 GB of VRAM; ResEnc L
   24 GB, ResEnc XL 40 GB. Other GPU work (the local LLM,
   other stacks) competes for it. One training at a time.
-- **How long a training can run -- say this plainly.** A training started from
-  the chat runs inside the nnU-Net tool container, and MedMCP removes that
-  container when it is idle: **about two minutes after the last nnU-Net tool call,
-  as soon as another GPU tool is used, or when MedMCP restarts.** So from the chat
-  only short test runs (`num_epochs` of a few) complete, and only while you keep
-  checking `training_status`. **A real training (hours to days) must be started by
-  the administrator as a detached job on the server** (the stack's README, "Long
-  trainings"); you can then follow it with `training_status` and stop it with
-  `stop_training` from any chat. Nothing is lost when a run is interrupted:
-  checkpoints are saved every few epochs and `resume_training(job_id)` continues
-  from the latest one.
+- **How long a training can run -- say this plainly, and take it from the tool,
+  not from memory.** The result of `start_training` says which of two cases
+  applies; repeat its `note`:
+  - **Background job** (the result has `medmcp_job` with `started: true`): MedMCP
+    runs the training in a container of its own. It keeps running when the chat is
+    idle or closed, while other tools are used and when MedMCP restarts, until it
+    is done or stopped. One background job at a time. The approval dialog marks
+    the call "Starts a job that keeps running after this chat".
+  - **Inside the tool container** (no `medmcp_job`; an older MedMCP): MedMCP
+    removes that container when it is idle, **about two minutes after the last
+    nnU-Net tool call, as soon as another GPU tool is used, or when MedMCP
+    restarts.** Then only short test runs complete from the chat, and only while
+    you keep checking `training_status`; a real training has to be started by the
+    administrator as a detached job on the server (the stack's README, "Long
+    trainings").
+  - If `medmcp_job` is there but does not say `started: true`, or the call failed
+    with "did not start the background job", **the training is not running**: say
+    so and give the reason (usually another job is running; it must finish or be
+    stopped first).
+  Nothing is lost when a run is interrupted or stopped: checkpoints are saved
+  every few epochs and `resume_training(job_id)` continues from the latest one.
 
 ## Workflow
 
@@ -56,18 +66,19 @@ Tell the user, briefly, before the first tool call:
    an hour or more for large datasets.
 4. **`start_training`** with dataset, configuration, fold (and `num_epochs` if the
    user wants a short run). It returns a `job_id` at once. Repeat the note from
-   the result about how long it keeps running. For a short test run, check
-   `training_status` about once a minute until it is done; otherwise the idle
-   container is removed and the run is interrupted.
+   the result about how long it keeps running. Only when the note says the
+   training runs inside the tool container: check `training_status` about once a
+   minute until a short test run is done, or the idle container is removed and
+   the run is interrupted. A background job needs no such watching.
 5. **Progress**: `training_status(job_id)` when the user asks -- epoch, losses,
    pseudo-Dice per class, ETA, and `progress.png` (open it in the viewer).
    Pseudo-Dice is computed on random validation patches during training: a trend,
    not the final score. The final validation Dice appears when the job is `done`.
-   For a long training running as a detached job, don't poll in a loop on your own.
+   `runs_in` says whether it is a background job. Don't poll a background job in a
+   loop on your own; the user can ask again later, also in a new chat.
 6. **Interrupted / stopped jobs**: `training_status` shows `interrupted` when the
-   container that ran it was removed. Offer `resume_training(job_id)` (for a long
-   training, say that it has to run as a detached job to get through). To stop on purpose:
-   `stop_training(job_id)` (checkpoints are kept).
+   container that ran it is gone. Offer `resume_training(job_id)`. To stop on
+   purpose: `stop_training(job_id)` (checkpoints are kept).
 7. **Done**: use the model with `predict` (see the `nnunet-inference` skill), and
    offer the remaining folds if only fold 0 was trained.
 

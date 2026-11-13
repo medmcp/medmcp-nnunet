@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend pool); `resume_training` continues from the latest checkpoint, written
   every 5 epochs instead of nnU-Net's 50. Long trainings run as a detached
   `medmcp-nnunet-job` container (README, "Long trainings").
+- Background jobs with a core that runs them: the image label declares
+  `medmcp-nnunet-job call` as job runner for `start_training` / `resume_training`.
+  When the core offers it (`MEDMCP_JOBS=1`), those tools validate the call and hand
+  it to the core, which runs it in a container of its own; the training then
+  outlives the chat, other GPU tools and a core restart. Without the offer the
+  in-container process and its two-minute warning stay as they were.
+  `training_status` reports `runs_in`.
 - `install_model` loads models from elsewhere in the layouts they are shared in:
   export zips, zipped / tarred / plain results folders (also wrapped in further
   folders), single model folders, one fold or only `checkpoint_best.pth`. nnU-Net

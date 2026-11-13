@@ -64,6 +64,7 @@ def fake_popen(monkeypatch: pytest.MonkeyPatch) -> type[FakePopen]:
     """Replace the detached launch with FakePopen."""
     FakePopen.instances = []
     monkeypatch.setattr(training.subprocess, "Popen", FakePopen)
+    monkeypatch.delenv(training.JOBS_ENV, raising=False)
     monkeypatch.setattr(training, "_LAUNCHED", {})
     return FakePopen
 
@@ -96,6 +97,49 @@ def test_start_training_launches_detached_job(
     assert r["job_id"] == JOB and r["status"] == "running"
     assert "about two minutes after the last nnU-Net tool call" in r["note"]
     assert "resume_training" in r["_render"]
+
+
+def test_start_training_hands_the_job_to_a_core_that_runs_jobs(
+    dirs: NnunetDirs, fake_popen: type[FakePopen], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With MEDMCP_JOBS=1 nothing is spawned here: the result asks the core for a job."""
+    monkeypatch.setenv(training.JOBS_ENV, "1")
+    make_preprocessed(dirs)
+    r = _start(dirs)
+    assert fake_popen.instances == []
+    assert r["status"] == "requested"
+    assert r.get("medmcp_job") == {"name": JOB}
+    assert "keeps running when this chat is idle or closed" in r["note"]
+    assert "two minutes" not in r["note"]
+    # The assistant must not report a start the core did not confirm.
+    assert "started: true" in r["_render"] and "NOT started" in r["_render"]
+
+
+def test_a_core_job_request_is_refused_like_any_start(
+    dirs: NnunetDirs, fake_popen: type[FakePopen], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks run before the request is made: no job is asked for a refused call."""
+    monkeypatch.setenv(training.JOBS_ENV, "1")
+    make_preprocessed(dirs)
+    make_model(dirs, trainer="nnUNetTrainer_5epochs", configuration="3d_fullres")
+    with pytest.raises(FileExistsError, match="resume_training"):
+        _start(dirs)
+
+
+def test_status_says_where_a_job_runs(dirs: NnunetDirs) -> None:
+    """A core-run job is reported as a background job, an in-container one as that."""
+    for job_id, core_job in (("a", "0123456789ab"), ("b", None)):
+        _jobs.write_state(
+            dirs.jobs / job_id,
+            {
+                "job_id": job_id,
+                "status": "done",
+                "core_job_id": core_job,
+                "request": {"dataset_name": "Dataset004_Hippocampus"},
+            },
+        )
+    assert training.training_status("a", nnunet_dir=dirs.root)["runs_in"] == "background job"
+    assert training.training_status("b", nnunet_dir=dirs.root)["runs_in"] == "tool container"
 
 
 def test_start_stops_predict_worker(

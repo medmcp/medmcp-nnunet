@@ -1,6 +1,9 @@
 """Tests for the standalone job entrypoint (nnU-Net itself is mocked)."""
 
+import json
+import re
 import signal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -118,3 +121,105 @@ def test_parser_defaults(dirs: NnunetDirs) -> None:
     )
     assert a.num_workers is None and a.continue_training is False
     assert signal.SIGTERM  # module imported for the handler
+
+
+def test_call_runs_an_approved_start_training_call(
+    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``call start_training '<json>'`` validates like the tool, then trains."""
+    make_preprocessed(dirs)
+    seen: dict[str, Any] = {}
+
+    def fake_train(args: Any) -> int:
+        seen["args"] = args
+        return 0
+
+    monkeypatch.setattr(job, "train", fake_train)
+    # As the model sent them: an integer dataset, the folder as a string.
+    arguments = json.dumps(
+        {"dataset": 4, "configuration": "2d", "num_epochs": 3, "nnunet_dir": str(dirs.root)}
+    )
+    assert job.call("start_training", arguments) == 0
+    args = seen["args"]
+    assert (args.dataset, args.configuration, args.fold) == ("Dataset004_Hippocampus", "2d", "0")
+    assert args.num_epochs == 3 and args.continue_training is False
+    assert args.nnunet_dir == str(dirs.root)
+
+
+def test_call_refuses_what_the_tool_refuses(
+    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Bad JSON, unknown arguments and a failed check end the job without training."""
+
+    def never(args: Any) -> int:
+        raise AssertionError("train must not run")
+
+    monkeypatch.setattr(job, "train", never)
+    assert job.call("start_training", "not json") == 2
+    assert job.call("start_training", "[1]") == 2
+    # Not preprocessed: the tool's own message.
+    (dirs.raw / "Dataset004_Hippocampus").mkdir(parents=True)
+    arguments = json.dumps({"dataset": "4", "nnunet_dir": str(dirs.root)})
+    assert job.call("start_training", arguments) == 1
+    assert "plan_and_preprocess" in capsys.readouterr().err
+    assert job.call("start_training", json.dumps({"dataset": "4", "command": "rm -rf"})) == 1
+    assert job.call("resume_training", json.dumps({"job_id": "nope", "nnunet_dir": "/x"})) == 1
+
+
+def test_call_resumes_with_continue(dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``call resume_training`` rebuilds the recorded request and continues it."""
+    make_preprocessed(dirs)
+    jid = "Dataset004_Hippocampus__2d__fold0__nnUNetTrainer__nnUNetPlans"
+    _jobs.write_state(
+        dirs.jobs / jid,
+        {
+            "job_id": jid,
+            "status": "stopped",
+            "request": {
+                "dataset_name": "Dataset004_Hippocampus",
+                "configuration": "2d",
+                "fold": "0",
+                "trainer": "nnUNetTrainer",
+                "plans": "nnUNetPlans",
+                "device": "auto",
+                "checkpoint_every": 5,
+            },
+        },
+    )
+    seen: dict[str, Any] = {}
+
+    def fake_train(args: Any) -> int:
+        seen["args"] = args
+        return 0
+
+    monkeypatch.setattr(job, "train", fake_train)
+    arguments = json.dumps({"job_id": jid, "num_epochs": 7, "nnunet_dir": str(dirs.root)})
+    assert job.call("resume_training", arguments) == 0
+    assert seen["args"].continue_training is True and seen["args"].num_epochs == 7
+
+
+def test_the_image_label_declares_the_job_runner_this_entrypoint_implements() -> None:
+    """The Dockerfile's label and the ``call`` subcommand name the same tools."""
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    match = re.search(r"^LABEL org\.medmcp\.stack='(.*)'$", dockerfile, re.M)
+    assert match is not None
+    declared = json.loads(match.group(1))["job"]
+    assert declared["command"] == ["medmcp-nnunet-job", "call"]
+    assert set(declared["tools"]) == job.JOB_TOOLS
+
+
+def test_a_core_job_records_its_id_in_the_state(
+    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status can tell a core-run job from an in-container one."""
+    make_preprocessed(dirs)
+    monkeypatch.setenv("MEDMCP_JOB_ID", "0123456789ab")
+
+    def fake_run(request: dict[str, Any], update: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(_run_train, "run", fake_run)
+    assert job.train(_args(dirs)) == 0
+    jid = "Dataset004_Hippocampus__2d__fold0__nnUNetTrainer__nnUNetPlans"
+    state = _jobs.read_state(dirs.jobs / jid)
+    assert state is not None and state["core_job_id"] == "0123456789ab"

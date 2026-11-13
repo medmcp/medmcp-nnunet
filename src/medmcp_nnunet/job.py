@@ -5,12 +5,19 @@ server: it takes its parameters on the command line, writes its state, log and
 nnU-Net's results to files under the workspace, and can therefore be launched by
 anything that runs the stack image with the workspace mounted --
 
-- today: ``start_training`` spawns it as a detached process inside the stack
-  container (so it ends when the core removes that container: idle, or restart);
-- later: a core-managed job container running the same image, e.g.
-  ``docker run -d ... ghcr.io/medmcp/nnunet medmcp-nnunet-job train --dataset 4 ...``.
+- a MedMCP core that runs stack jobs starts it in a container of its own, from
+  the approved tool call: ``medmcp-nnunet-job call start_training '<arguments>'``
+  (the image's ``org.medmcp.stack`` label names ``medmcp-nnunet-job call`` as its
+  job runner). ``call`` validates the arguments exactly as the tool does and then
+  runs ``train``;
+- without such a core, ``start_training`` spawns ``train`` as a detached process
+  inside the stack container (so it ends when the core removes that container:
+  idle, or restart);
+- by hand: ``docker run -d ... <image> medmcp-nnunet-job train --dataset 4 ...``.
 
 Usage::
+
+    medmcp-nnunet-job call start_training|resume_training '<JSON arguments>'
 
     medmcp-nnunet-job train --dataset 4 --configuration 3d_fullres --fold 0 \
         [--trainer nnUNetTrainer] [--plans nnUNetPlans] [--continue] \
@@ -23,6 +30,7 @@ The job's files are in ``<nnunet_dir>/jobs/<job_id>/`` (see
 
 import argparse
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -116,7 +124,44 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--smauglab-config", default=None, help="SmaugLab JSON config to train with")
     t.add_argument("--npz", action="store_true", help="also save validation softmax")
     t.add_argument("--nnunet-dir", default=None, help="root holding raw/preprocessed/results")
+    c = sub.add_parser("call", help="run an approved start/resume_training call as a job")
+    c.add_argument("tool", choices=sorted(JOB_TOOLS))
+    c.add_argument("arguments", help="the tool call's arguments, as one JSON object")
     return p
+
+
+# The tools whose calls a core may run as a job (as the image label declares).
+JOB_TOOLS = frozenset({"start_training", "resume_training"})
+
+
+def call(tool: str, arguments: str) -> int:
+    """Run the ``call`` subcommand: a tool call's arguments, validated, then ``train``.
+
+    The arguments are the ones the person approved for the tool, so they go
+    through the same checks (and the same type coercion FastMCP applies) as in
+    the tool; a call the tool would refuse fails here with the same message.
+    """
+    from pydantic import ValidationError, validate_call
+
+    from medmcp_nnunet.tools import training
+
+    try:
+        parsed: object = json.loads(arguments)
+    except json.JSONDecodeError as exc:
+        print(f"arguments are not JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(parsed, dict):
+        print("arguments must be a JSON object", file=sys.stderr)
+        return 2
+    kwargs: JsonDict = parsed  # pyright: ignore[reportUnknownVariableType]
+    prepare = training.prepare_start if tool == "start_training" else training.prepare_resume
+    try:
+        dirs, request = validate_call(prepare)(**kwargs)
+    except (ValidationError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        print(f"{tool} refused: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    argv = training.job_argv(dirs, request, continue_training=tool == "resume_training")
+    return train(_parser().parse_args(argv))
 
 
 def _job_copy(jdir: Path, config: str | None) -> str | None:
@@ -184,6 +229,8 @@ def train(args: argparse.Namespace) -> int:
         "exit_code": None,
         "error": None,
         "nnunet_dir": str(dirs.root),
+        # Set when a MedMCP core runs this as a job container of its own.
+        "core_job_id": os.environ.get("MEDMCP_JOB_ID") or None,
         "log": str(log_path),
         "request": request,
         "attempts": attempts,
@@ -243,7 +290,12 @@ def train(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> None:
     """Console-script entry point."""
     args = _parser().parse_args(argv)
-    code = train(args) if args.command == "train" else 2
+    if args.command == "train":
+        code = train(args)
+    elif args.command == "call":
+        code = call(args.tool, args.arguments)
+    else:
+        code = 2
     sys.stdout.flush()
     sys.stderr.flush()
     # Skip interpreter teardown: nnU-Net's augmenter threads and CUDA context can
