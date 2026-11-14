@@ -93,7 +93,11 @@ Tell the user, briefly, before the first tool call:
 Offer this when the user wants all 5 folds, a full 1000-epoch model, or has a
 cluster: here the GPU is shared with the local LLM and one fold takes hours to days.
 
-1. `create_dataset` and `plan_and_preprocess` here as usual (steps 2-3 above).
+1. **A folder the user names that holds `raw/`, `preprocessed/` and `results/`
+   is an nnU-Net root**: pass it as `nnunet_dir` to every call (list_models,
+   export_training_package) and use the dataset already in it. Do not create
+   or plan it again. Only a dataset that does not exist yet needs
+   `create_dataset` and `plan_and_preprocess` first (steps 2-3 above).
 2. `export_training_package(dataset)` writes one `.tar` with the training cases,
    the plans and cross-validation split made here, a README, `train.sh` and
    `train_slurm.sh`. Defaults: 5 folds, 1000 epochs, raw data only (the other
