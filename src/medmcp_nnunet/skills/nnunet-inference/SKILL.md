@@ -57,6 +57,15 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    `predict` refuses a model with "there is no record that the user confirmed where
    it comes from", do the same four steps with the model folder as `model_path`.
    Models trained in this workspace need none of this.
+   **Prefer full resolution.** Each model's `expected_input.spacing_xyz_mm` is
+   the voxel size it works at; `low_resolution` marks coarse variants such as
+   TotalSegmentator's `..._6mm_...` / `..._3mm_...` datasets or `3d_lowres`.
+   Use a full-resolution variant of the same model when one is listed, unless
+   the user asked for speed. If only a low-resolution one is installed, say so
+   in the plan and the answer. For TotalSegmentator structures (CT task
+   `total`, MR task `total_mr`), medmcp-totalsegmentator's `segment_anatomy`
+   runs the full-resolution model by default; prefer it when that stack is
+   available.
 2. **Match the inputs to the model's channels.** `list_models` shows each
    model's `channel_names` in order (e.g. `["T1", "FLAIR"]`). Every case passed to
    `predict` must provide exactly those images, in that order, as a list per case:
@@ -82,7 +91,12 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
 5. **Report** per the tool's `_render`: say which file was used as which input
    channel (`channel_assignment`) and show any `warnings` -- the model cannot
    tell a T1 from a FLAIR, so a mix-up gives a wrong segmentation without an
-   error, and the user is the only check. Offer to open the segmentation over the
+   error, and the user is the only check. Name the model's resolution
+   (`model_spacing_xyz_mm`) and relay every entry of `caveats`: a
+   low-resolution model, or an image whose field of view is much smaller than
+   the model's training images (`expected_input.training_median_fov_xyz_mm`),
+   e.g. an 86 mm prostate slab given to a body model. When a volume then
+   differs from a reference, discuss these as likely reasons. Offer to open the segmentation over the
    image in the viewer.
 
 ## Gotchas
@@ -92,6 +106,9 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
   view, similar resolution. Do not run a brain-MRI model on CT, or a T1 model on a
   FLAIR. If unsure, check the model's `dataset.json` (channel names and labels) and
   ask the user.
+- **Field of view**: `predict` compares each image's extent (size x spacing
+  from the header) with the median training image size in plans.json and adds
+  a caveat when an extent is below half of it. It does not refuse to run.
 - **Several cases at once** go in one `predict` call. The model also stays loaded
   for 10 minutes after a call (`model_reused` in the result), so a follow-up call
   with the same model starts at once. Very large batches can hit the tool timeout

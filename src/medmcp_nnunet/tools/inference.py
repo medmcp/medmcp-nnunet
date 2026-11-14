@@ -32,8 +32,69 @@ class PredictResult(TypedDict):
     export_device: list[str]
     channel_assignment: list[dict[str, str]]
     expected_input: dict[str, Any]
+    model_spacing_xyz_mm: list[float] | None
+    low_resolution: bool
     warnings: list[str]
+    caveats: list[str]
     _render: str
+
+
+#: An input extent below this share of the training images' median extent (smallest
+#: against smallest, and so on, since the axis order of the two may differ) makes the
+#: input unlike what the model learned from: a small-FOV prostate slab (86 mm) for a
+#: body model trained on images around 280-360 mm, say.
+SMALL_FOV_RATIO = 0.5
+
+
+def _input_fov_mm(path: str) -> list[float] | None:
+    """Field of view of an image in mm (size times spacing), from its header only."""
+    import SimpleITK as sitk  # noqa: N813
+
+    reader: Any = sitk.ImageFileReader()  # SimpleITK's stubs leave these untyped
+    reader.SetFileName(path)
+    try:
+        reader.ReadImageInformation()
+    except RuntimeError:
+        return None
+    size: tuple[int, ...] = tuple(reader.GetSize())
+    spacing: tuple[float, ...] = tuple(reader.GetSpacing())
+    return [round(n * sp, 1) for n, sp in zip(size, spacing, strict=True)]
+
+
+def fov_caveats(cases: list[list[str]], training_fov: list[float] | None) -> list[str]:
+    """Caveats for cases whose field of view is much smaller than the model's training data.
+
+    Compares each case's first channel, extent by extent sorted by size, with the
+    median training image size nnU-Net recorded in plans.json. Silent when either is
+    unknown.
+    """
+    if not training_fov or len(training_fov) != 3:
+        return []
+    out: list[str] = []
+    for i, case in enumerate(cases):
+        fov = _input_fov_mm(case[0])
+        if fov is None or len(fov) != 3:
+            continue
+        pairs = zip(sorted(fov), sorted(training_fov), strict=True)
+        if any(f < SMALL_FOV_RATIO * t for f, t in pairs):
+            out.append(
+                f"case {i}: the image covers {' x '.join(f'{v:g}' for v in fov)} mm, much less "
+                "than the images this model was trained on (median "
+                f"{' x '.join(f'{v:g}' for v in training_fov)} mm). A model sees little "
+                "context in such a small field of view (a prostate slab for a body model, "
+                "say), so the segmentation and volumes may be less reliable: say so."
+            )
+    return out
+
+
+def resolution_caveat(dataset: str, spacing: list[float] | None) -> str:
+    """The caveat for a low-resolution model variant."""
+    at = f" ({' x '.join(f'{v:g}' for v in spacing)} mm voxels)" if spacing else ""
+    return (
+        f"{dataset} is a low-resolution model{at}: small and thin structures lose detail "
+        "and volumes are approximate. Name the resolution when reporting; a full-resolution "
+        "variant of the model would be more accurate if one is available."
+    )
 
 
 def _name_tokens(text: str) -> set[str]:
@@ -127,7 +188,10 @@ def predict(
         nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
 
     Returns:
-        ``PredictResult`` with the output paths, the model used and timings.
+        ``PredictResult`` with the output paths, the model used and timings, the
+        model's working resolution (``model_spacing_xyz_mm``, ``low_resolution``) and
+        ``caveats``: a low-resolution model, or an input whose field of view is much
+        smaller than the model's training images.
 
     Raises:
         FileNotFoundError: an input or the model is missing.
@@ -226,6 +290,17 @@ def predict(
             f"The model's trainer class {fallback!r} is not installed; the network was "
             "built with nnU-Net's standard trainer and the weights loaded without mismatch."
         )
+    expected: dict[str, Any] = dict(info["expected_input"])
+    spacing = expected.get("spacing_xyz_mm")
+    low_res = bool(expected.get("low_resolution"))
+    caveats = fov_caveats(cases, expected.get("training_median_fov_xyz_mm"))
+    if low_res:
+        caveats.insert(0, resolution_caveat(str(info["dataset"]), spacing))
+    caveat_rule = (
+        "\nRelay every entry of caveats with the result; they change how far it can be trusted."
+        if caveats
+        else ""
+    )
     assignment = [{name: path for name, path in zip(channels, case, strict=True)} for case in cases]
     warn_rule = (
         "\nShow every entry of warnings and ask the user to confirm the inputs before "
@@ -250,12 +325,16 @@ def predict(
         "accumulation": accumulation,
         "export_device": [str(e) for e in result.get("export_device", [])],
         "channel_assignment": assignment,
-        "expected_input": dict(info["expected_input"]),
+        "expected_input": expected,
+        "model_spacing_xyz_mm": spacing,
+        "low_resolution": low_res,
         "warnings": warnings,
+        "caveats": caveats,
         "_render": (
             "DISPLAY RULES:\nReport each output path, the model (dataset, configuration, "
-            "folds, checkpoint), the device and predict_sec. Show the label legend "
-            f"(labels: name -> value).{cpu_note}\n"
+            "folds, checkpoint) with its working resolution (model_spacing_xyz_mm; say "
+            "'low-resolution' if low_resolution), the device and predict_sec. Show the label "
+            f"legend (labels: name -> value).{cpu_note}{caveat_rule}\n"
             "State which image was used as which input channel (channel_assignment), so "
             f"the user can see a mix-up.{warn_rule}\n"
             "NEXT ACTION: offer to open the segmentation over the input in the viewer. The "

@@ -300,6 +300,8 @@ def test_describe_model_reports_what_the_model_expects(dirs: NnunetDirs, tmp_pat
         "channels": [{"index": 0, "name": "T2w", "normalization": "ZScoreNormalization"}],
         "spacing_xyz_mm": [0.5, 1.0, 3.0],
         "patch_size": [32, 64, 64],
+        "training_median_fov_xyz_mm": None,  # the test plans record no median image size
+        "low_resolution": False,
     }
     assert m["licence"] == "CC-BY-4.0" and m["description"] == "demo"
     assert any("not part of nnU-Net" in n for n in m["notes"])
