@@ -69,9 +69,17 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    `checkpoint_final.pth`, ensembled. For a model that is still training (or was
    stopped), pass `checkpoint="checkpoint_best.pth"` and say the result comes from
    an unfinished model; a downloaded model that ships only `checkpoint_best.pth`
-   needs the same argument. Outputs go next to the input unless `output_dir` is
-   given.
-4. **Report** per the tool's `_render`: say which file was used as which input
+   needs the same argument. **Always pass `output_dir`**: the folder the user
+   named, word for word; if they named none, a new folder outside the dataset
+   (e.g. `<workspace>/nnunet/predictions/<Dataset>`). Without it the segmentation
+   lands next to the input, inside the user's dataset.
+4. **Say what the model found.** "Segmentation written" is not an answer. Call
+   `label_statistics` (medmcp-tptbox) on each output and report, per label value
+   present, the model's label name (from `labels`), volume in mL and number of
+   components; name the labels the model has but did not find (for a lesion model:
+   "no lesions found" is a result). If medmcp-tptbox is not installed, say that
+   volumes need it.
+5. **Report** per the tool's `_render`: say which file was used as which input
    channel (`channel_assignment`) and show any `warnings` -- the model cannot
    tell a T1 from a FLAIR, so a mix-up gives a wrong segmentation without an
    error, and the user is the only check. Offer to open the segmentation over the

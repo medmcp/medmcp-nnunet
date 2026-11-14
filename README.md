@@ -32,6 +32,7 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 | `training_status` | Progress of one job, or all jobs | `job_id?` | Status, epoch / num_epochs, losses, pseudo-Dice per class, best EMA pseudo-Dice, mean epoch time, ETA, checkpoints, final validation Dice, `progress.png`, augmentation workers and `batch_transport` |
 | `stop_training` | Stop a job (checkpoints kept) | `job_id` | Status, checkpoints |
 | `resume_training` | Continue an interrupted or stopped job from its latest checkpoint | `job_id`, `device?`, `num_workers?`, `checkpoint_every?`, `num_epochs?` | As `start_training` |
+| `export_training_package` | Pack a planned dataset (raw data, plans, CV split, README, `train.sh`, SLURM script) to train on another computer | `dataset`, `configuration?`, `folds?`, `trainer?`, `include_preprocessed`, `output_path?` | `.tar` path, size, commands |
 
 ### Background training, and its limit
 
@@ -133,6 +134,19 @@ from another container within 10 s). The output goes to the job log
 reboot or `docker stop`, run the command again with `--continue` (or
 `resume_training` for a short remainder). Remove the finished container with
 `docker rm`.
+
+### Training on another computer
+
+`export_training_package` writes one `.tar` with the raw training cases, the plans
+and `splits_final.json` made here, a README, `train.sh` and `train_slurm.sh` (a SLURM
+array job, one fold per GPU). The other computer preprocesses with the shipped plans
+(`nnUNetv2_preprocess`, not re-planning) and trains on the same split, so its folds
+compare with folds trained here. The README ends with
+`nnUNetv2_export_model_to_zip`; that zip goes back into the workspace and
+`install_model` loads it (with the usual trust question). Checked on the MSD
+hippocampus dataset (260 cases): pack, preprocess and train 1 epoch in a separate
+container, export, install, predict. The package holds the training images and
+labels, so it may only go to a computer approved for that data.
 
 ### Where nnU-Net's data lives
 
