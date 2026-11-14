@@ -33,10 +33,12 @@ def make_model(
     folds: dict[str, list[str]] | None = None,
     channels: list[str] | None = None,
     trained_here: bool = True,
+    plans_config: dict[str, object] | None = None,
 ) -> Path:
     """Create a fake trained-model folder; ``folds`` maps fold -> checkpoint names.
 
-    ``trained_here`` also writes the training job's record, which is what tells a
+    ``plans_config`` is the configuration's entry in plans.json (spacing, median image
+    size, ...). ``trained_here`` also writes the training job's record, which is what tells a
     model of this workspace from one that came from elsewhere.
     """
     mdir = dirs.results / dataset / f"{trainer}__{plans}__{configuration}"
@@ -57,7 +59,14 @@ def make_model(
                 }
             )
         )
-    (mdir / "plans.json").write_text(json.dumps({"configurations": {configuration: {}}}))
+    (mdir / "plans.json").write_text(
+        json.dumps(
+            {
+                "configurations": {configuration: plans_config or {}},
+                "transpose_forward": [0, 1, 2],
+            }
+        )
+    )
     ch = channels or ["MRI"]
     (mdir / "dataset.json").write_text(
         json.dumps(

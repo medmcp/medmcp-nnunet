@@ -204,6 +204,24 @@ def trainer_in_nnunet(trainer: str) -> bool | None:
     return False
 
 
+#: A model working at this voxel size or coarser in every axis is a low-resolution
+#: variant (TotalSegmentator's "_6mm"/"_3mm" models, a 3d_lowres configuration): thin
+#: and small structures lose detail and volumes are approximate.
+LOW_RESOLUTION_MM = 3.0
+
+
+def _to_xyz(values: list[float], forward: list[int]) -> list[float] | None:
+    """Undo nnU-Net's axis order: plans.json stores (z, y, x) permuted by transpose_forward."""
+    if len(values) == 3 and sorted(forward) == [0, 1, 2]:
+        zyx = [0.0, 0.0, 0.0]
+        for i, axis in enumerate(forward):
+            zyx[axis] = values[i]
+        return list(reversed(zyx))
+    if len(values) == 2:
+        return list(reversed(values))
+    return None
+
+
 def _expected_input(plans: JsonDict, config: str, channels: list[str]) -> JsonDict:
     """What the model was trained on, as far as plans.json records it."""
     configs: JsonDict = dict(plans.get("configurations", {}))
@@ -213,17 +231,17 @@ def _expected_input(plans: JsonDict, config: str, channels: list[str]) -> JsonDi
         cfg = {**dict(configs.get(str(parent), {})), **cfg}
     norms: list[Any] = list(cfg.get("normalization_schemes", []))
     spacing: list[float] = [float(x) for x in cfg.get("spacing", [])]
-    # plans.json stores the spacing in nnU-Net's internal axis order: the reader's
-    # (z, y, x) permuted by transpose_forward. Undo both to report x, y, z.
     forward: list[int] = [int(i) for i in plans.get("transpose_forward", [])]
-    spacing_xyz: list[float] | None = None
-    if len(spacing) == 3 and sorted(forward) == [0, 1, 2]:
-        zyx = [0.0, 0.0, 0.0]
-        for i, axis in enumerate(forward):
-            zyx[axis] = spacing[i]
-        spacing_xyz = [round(v, 4) for v in reversed(zyx)]
-    elif len(spacing) == 2:
-        spacing_xyz = [round(v, 4) for v in reversed(spacing)]
+    xyz = _to_xyz(spacing, forward)
+    spacing_xyz = [round(v, 4) for v in xyz] if xyz is not None else None
+    # The training images' median size after cropping, in mm: the field of view the
+    # model is used to. nnU-Net records it per configuration, in voxels at its spacing.
+    median: list[float] = [float(x) for x in cfg.get("median_image_size_in_voxels", [])]
+    fov_xyz: list[float] | None = None
+    if len(median) == len(spacing) == 3:
+        fov = _to_xyz([m * sp for m, sp in zip(median, spacing, strict=True)], forward)
+        fov_xyz = [round(v, 1) for v in fov] if fov is not None else None
+    low_res = config == "3d_lowres" or bool(spacing and min(spacing) >= LOW_RESOLUTION_MM)
     return {
         "channels": [
             {
@@ -235,6 +253,8 @@ def _expected_input(plans: JsonDict, config: str, channels: list[str]) -> JsonDi
         ],
         "spacing_xyz_mm": spacing_xyz,
         "patch_size": cfg.get("patch_size"),
+        "training_median_fov_xyz_mm": fov_xyz,
+        "low_resolution": low_res,
     }
 
 
@@ -429,7 +449,12 @@ def list_models(dataset: str | int | None = None, nnunet_dir: Path | None = None
         "datasets": datasets,
         "_render": (
             "DISPLAY RULES:\nShow models as a table: dataset, configuration, trainer, plans, "
-            "folds (with validation Dice; mark folds without checkpoint_final as incomplete). "
+            "folds (with validation Dice; mark folds without checkpoint_final as incomplete), "
+            "and the working spacing (expected_input.spacing_xyz_mm), marking models with "
+            "expected_input.low_resolution as low-resolution. When choosing a model, prefer a "
+            "full-resolution variant of the same model over a low-resolution one unless the "
+            "user asked for speed; if only a low-resolution variant is here, say so before "
+            "using it. "
             "Then list datasets with their preprocessed configurations. If nothing is found, "
             "say so and mention install_model (zip) or create_dataset + training.\n"
             "NEXT ACTION: ask what the user wants to do (predict, train, export)."

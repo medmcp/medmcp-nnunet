@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `predict` names the model's working resolution (`model_spacing_xyz_mm`,
+  `low_resolution`) and returns `caveats`: a low-resolution model (spacing of 3 mm or
+  more in every axis, or `3d_lowres`), and an input whose field of view is below half of
+  the model's median training image size in any extent (e.g. an 86 mm prostate slab for
+  TotalSegmentator-MRI's body model).
+- `list_models` reports each model's `training_median_fov_xyz_mm` and `low_resolution` in
+  `expected_input`, and its display rules prefer a full-resolution variant.
+
 ## [0.1.0] - 2026-11-14
 
 ### Added

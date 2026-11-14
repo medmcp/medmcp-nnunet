@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from medmcp_nnunet.tools._paths import NnunetDirs
@@ -180,3 +181,64 @@ def test_unknown_trainer_falls_back_to_base_trainer(monkeypatch: pytest.MonkeyPa
     assert lookup("TrainerNobodyHasInstalled") is nnUNetTrainer
     assert _run_predict._FALLBACKS == ["TrainerNobodyHasInstalled"]  # pyright: ignore[reportPrivateUsage]
     assert lookup("nnUNetTrainer_5epochs").__name__ == "nnUNetTrainer_5epochs"
+
+
+#: TotalSegmentator-MRI's 6 mm model as plans.json records it (median training image
+#: 48 x 46 x 60 voxels at 6 mm, i.e. about 288 x 276 x 360 mm).
+_BODY_6MM: dict[str, object] = {
+    "spacing": [6.0, 6.0, 6.0],
+    "median_image_size_in_voxels": [48, 46, 60],
+}
+
+
+def _nifti(path: Path, size: tuple[int, int, int], spacing: tuple[float, float, float]) -> str:
+    import SimpleITK as sitk  # noqa: N813
+
+    image = sitk.GetImageFromArray(np.zeros(size[::-1], dtype=np.uint8))
+    image.SetSpacing(spacing)  # pyright: ignore[reportUnknownMemberType]
+    sitk.WriteImage(image, str(path))
+    return str(path)
+
+
+def test_predict_names_a_low_resolution_model_and_a_small_field_of_view(
+    dirs: NnunetDirs, tmp_path: Path
+) -> None:
+    """The D12 case: a 6 mm body model on an 86 mm prostate slab gets two caveats."""
+    make_model(dirs, dataset="Dataset873_TotalSegMRI_total_6mm", plans_config=_BODY_6MM)
+    slab = _nifti(tmp_path / "prostate_T2.nii.gz", (20, 20, 6), (10.0, 10.0, 14.4))
+    with patch(_RUNNER, side_effect=_fake_runner([])):
+        r = predict([slab], dataset="873", nnunet_dir=dirs.root, output_dir=tmp_path / "o")
+    assert r["low_resolution"] is True
+    assert r["model_spacing_xyz_mm"] == [6.0, 6.0, 6.0]
+    assert r["expected_input"]["training_median_fov_xyz_mm"] == [360.0, 276.0, 288.0]
+    resolution, fov = r["caveats"]
+    assert "low-resolution" in resolution and "6 x 6 x 6 mm" in resolution
+    assert "200 x 200 x 86.4 mm" in fov and "less reliable" in fov
+    assert "caveats" in r["_render"]
+    assert r["warnings"] == []
+
+
+def test_predict_without_caveats_for_a_body_sized_image(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A full-resolution model on an image the size of its training data: no caveats."""
+    full: dict[str, object] = {
+        "spacing": [1.5, 1.5, 1.5],
+        "median_image_size_in_voxels": [192, 184, 240],
+    }
+    make_model(dirs, plans_config=full)
+    body = _nifti(tmp_path / "body.nii.gz", (40, 40, 40), (8.0, 8.0, 8.0))
+    with patch(_RUNNER, side_effect=_fake_runner([])):
+        r = predict([body], dataset="4", nnunet_dir=dirs.root, output_dir=tmp_path / "o")
+    assert r["low_resolution"] is False
+    assert r["caveats"] == []
+    assert "caveats" not in r["_render"]
+
+
+def test_an_unreadable_input_skips_the_field_of_view_check(
+    dirs: NnunetDirs, tmp_path: Path
+) -> None:
+    """The check reads headers only; a file it cannot read is left to nnU-Net."""
+    make_model(dirs, plans_config=_BODY_6MM)
+    (img,) = _inputs(tmp_path, ["a.nii.gz"])
+    with patch(_RUNNER, side_effect=_fake_runner([])):
+        r = predict([img], dataset="4", nnunet_dir=dirs.root, output_dir=tmp_path / "o")
+    assert len(r["caveats"]) == 1  # the resolution caveat only
