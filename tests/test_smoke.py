@@ -19,6 +19,7 @@ EXPECTED_TOOLS = {
     "training_status",
     "stop_training",
     "resume_training",
+    "export_training_package",
 }
 
 

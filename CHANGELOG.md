@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `export_training_package`: one `.tar` with a planned dataset (raw cases, plans, CV split),
+  README, `train.sh` and a SLURM array script, to train on a cluster; the model comes back as
+  nnU-Net's export zip through `install_model`.
 - A training run as a core job reports its progress to the core (epoch, best EMA pseudo-Dice,
   time left) through `MEDMCP_JOB_PROGRESS`; MedMCP shows it in the header.
 - `create_dataset(source_dir=…)`: a folder with `imagesTr/` and `labelsTr/` (Decathlon or

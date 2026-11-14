@@ -11,6 +11,7 @@ from importlib.resources import files as _pkg_files
 from mcp.server.fastmcp import FastMCP
 
 from medmcp_nnunet.tools.dataset import create_dataset, plan_and_preprocess
+from medmcp_nnunet.tools.handoff import export_training_package
 from medmcp_nnunet.tools.inference import predict
 from medmcp_nnunet.tools.models import export_model, install_model, list_models
 from medmcp_nnunet.tools.training import (
@@ -34,6 +35,8 @@ mcp.add_tool(start_training)
 mcp.add_tool(training_status)
 mcp.add_tool(stop_training)
 mcp.add_tool(resume_training)
+# Training on another computer.
+mcp.add_tool(export_training_package)
 
 
 def server_config() -> dict[str, object]:

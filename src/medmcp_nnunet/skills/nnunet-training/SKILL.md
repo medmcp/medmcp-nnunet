@@ -4,8 +4,9 @@ description: >
   Train a new segmentation model (nnU-Net v2) on the user's own labelled images --
   "train a model on my data", "I have images with masks/annotations", "make my own
   segmentation model", "fine-tune". Build the dataset, plan and preprocess, train
-  in the background, follow progress, stop/resume, and use the result. Sets
-  expectations on time, GPU memory, folds and how long a training can run.
+  in the background, follow progress, stop/resume, and use the result; or pack
+  the dataset to train on a cluster / another computer and load the model back.
+  Sets expectations on time, GPU memory, folds and how long a training can run.
 license: Apache-2.0
 compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnunet).
 ---
@@ -86,6 +87,23 @@ Tell the user, briefly, before the first tool call:
    purpose: `stop_training(job_id)` (checkpoints are kept).
 7. **Done**: use the model with `predict` (see the `nnunet-inference` skill), and
    offer the remaining folds if only fold 0 was trained.
+
+## Training on another computer (cluster, bigger GPU)
+
+Offer this when the user wants all 5 folds, a full 1000-epoch model, or has a
+cluster: here the GPU is shared with the local LLM and one fold takes hours to days.
+
+1. `create_dataset` and `plan_and_preprocess` here as usual (steps 2-3 above).
+2. `export_training_package(dataset)` writes one `.tar` with the training cases,
+   the plans and cross-validation split made here, a README, `train.sh` and
+   `train_slurm.sh`. Defaults: 5 folds, 1000 epochs, raw data only (the other
+   computer preprocesses with the shipped plans). Report the path, size and the
+   numbered commands from the result.
+3. Say plainly: **the package contains the training images and labels**; only copy
+   it to a computer approved for this data.
+4. Back: the README's last command writes `<Dataset>_model.zip`. When the user puts
+   it into the workspace, load it with `install_model` (the trust question applies,
+   as for any file made outside MedMCP), then `predict`.
 
 ## Gotchas
 
