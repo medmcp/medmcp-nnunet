@@ -196,6 +196,8 @@ def export_training_package(
         output_path: The ``.tar`` to write (default
             ``<nnunet_dir>/exports/<Dataset>__training.tar``).
         nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+            When the user points at a folder with ``raw/``, ``preprocessed/`` and
+            ``results/`` (an earlier training), pass that folder here.
 
     Returns:
         ``TrainingPackageResult`` with the package path, size, what it trains and
