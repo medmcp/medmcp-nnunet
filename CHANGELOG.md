@@ -16,6 +16,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   TotalSegmentator-MRI's body model).
 - `list_models` reports each model's `training_median_fov_xyz_mm` and `low_resolution` in
   `expected_input`, and its display rules prefer a full-resolution variant.
+- `create_dataset` splits 4D multi-channel images (the Decathlon layout, e.g. Prostate
+  T2 + ADC in one file) into one file per channel, and derives case ids from the folder
+  names when every case has the same file names (KiTS' `case_x/imaging.nii.gz`).
+- `predict` warns when an input's intensities contradict the model's modality (a CT for
+  an MR model, or an image without air values for a CT model).
+- `plan_and_preprocess` returns `warnings`, e.g. for a requested configuration nnU-Net
+  did not plan (`3d_lowres` on small images).
+
+### Changed
+
+- `create_dataset` refuses, with what to change: a spacing mismatch between image and
+  label (nnU-Net's integrity check fails on it later; origin/direction differences stay
+  warnings, now naming which one), `channel_names` that reorder `dataset.json`'s
+  channels, a non-consecutive label legend or label values outside `label_names` (listing
+  every value found), a case with a missing or extra channel file (naming the files),
+  a 4D file passed as one channel, a folder (DICOM series) as input, unsupported formats
+  (`.mhd`) and mixed endings. It warns when a dataset has fewer than 5 cases.
+- `start_training` refuses folds 0-4 for a dataset with fewer than 5 cases and no custom
+  split (nnU-Net's 5-fold split failed in the background job); `fold="all"` works.
+- `plan_and_preprocess` failures lead with nnU-Net's own `Error:` lines from the
+  integrity check instead of a traceback.
+- `predict` refuses a 4D input, a 2D image for a 3D model, channels of different shape,
+  RGB images, a DICOM folder and images with NaN values (which gave an empty mask), each
+  with what to change, instead of crashing in nnU-Net or writing a wrong result.
 
 ## [0.1.0] - 2026-11-14
 
