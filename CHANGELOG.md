@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an MR model, or an image without air values for a CT model).
 - `plan_and_preprocess` returns `warnings`, e.g. for a requested configuration nnU-Net
   did not plan (`3d_lowres` on small images).
+- `install_model` accepts a download folder holding one model zip/tar next to other files
+  (a plans json, `splits_final.json`, a note, a custom trainer `.py`): it inspects and
+  installs the archive and returns `archive_used` and `companion_files`, saying what each
+  other file is. A `.py` is reported as code (with the classes it defines, read without
+  running it) and is never run or installed; a plans json is compared with the archive's.
+  Several archives in the folder give a question naming them; an archive with weights but
+  no `plans.json`/`dataset.json` gives the missing files and the loose ones; a folder with
+  no weights at all lists what is missing.
 
 ### Changed
 

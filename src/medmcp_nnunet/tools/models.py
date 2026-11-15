@@ -17,6 +17,7 @@ its source -- and ``predict`` refuses a model that was neither trained here nor
 confirmed that way (:func:`require_trusted`).
 """
 
+import ast
 import contextlib
 import functools
 import importlib.util
@@ -28,7 +29,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from medmcp_nnunet.tools import _jobs
 from medmcp_nnunet.tools._paths import (
@@ -65,6 +66,10 @@ class InstallResult(TypedDict):
     source_info: dict[str, Any]
     results_dir: str
     source: str
+    # Present when model_path was a folder holding one model archive plus other files:
+    # the archive that was used, and what each other file is (code, plans, notes).
+    archive_used: NotRequired[str]
+    companion_files: NotRequired[list[dict[str, Any]]]
     _render: str
 
 
@@ -669,8 +674,28 @@ def _refuse_non_model(source: str, names: list[str], found: list[Path]) -> None:
         )
     raise ValueError(
         "Not an nnU-Net v2 model: no folder with plans.json, dataset.json and "
-        f"fold_*/checkpoint_*.pth found in {source} (looked {_MAX_DEPTH} levels deep)."
+        f"fold_*/checkpoint_*.pth found in {source} (looked {_MAX_DEPTH} levels deep). "
+        f"{_found_summary(names)}"
     )
+
+
+def _found_summary(names: list[str]) -> str:
+    """One sentence on what a listing holds, so the user sees what is missing."""
+    base = [PurePosixPath(n).name for n in names if not _is_junk(PurePosixPath(n).parts)]
+    has = {
+        "plans.json": "plans.json" in base,
+        "dataset.json": "dataset.json" in base,
+        "a .pth checkpoint": any(b.endswith(".pth") for b in base),
+    }
+    missing = [k for k, v in has.items() if not v]
+    other_json = sorted(b for b in base if b.endswith(".json") and b not in has)[:5]
+    py = sorted(b for b in base if b.endswith(".py"))[:5]
+    parts = [f"Missing: {', '.join(missing)}." if missing else ""]
+    if other_json:
+        parts.append(f"Other JSON files: {', '.join(other_json)}.")
+    if py:
+        parts.append(f"Python files (code, not a model): {', '.join(py)}.")
+    return " ".join(p for p in parts if p)
 
 
 def _check_listing(source: str, names: list[str]) -> None:
@@ -756,6 +781,202 @@ def _extract_archive(src: Path, staging: Path, free: int, *, metadata_only: bool
         tf.extractall(staging, members=members, filter="data")
 
 
+_ARCHIVE_ENDINGS = (".zip", *_TAR_ENDINGS)
+_MAX_CODE_BYTES = 2 * 2**20
+
+
+def _archive_names(archive: Path) -> list[str]:
+    """Member names of a zip/tar, without junk entries."""
+    try:
+        if archive.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(archive) as zf:
+                names = zf.namelist()
+        else:
+            with tarfile.open(archive) as tf:
+                names = tf.getnames()
+    except (zipfile.BadZipFile, tarfile.ReadError, OSError) as exc:
+        raise ValueError(
+            f"{archive.name} cannot be read as an archive ({exc}); the download may be incomplete."
+        ) from exc
+    return [n for n in names if not _is_junk(PurePosixPath(n).parts)]
+
+
+def _archive_plans(archive: Path) -> list[JsonDict]:
+    """The plans.json files inside an archive (small JSON only, nothing executed)."""
+    plans: list[JsonDict] = []
+    if archive.name.lower().endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            for i in zf.infolist():
+                if PurePosixPath(i.filename).name == "plans.json" and _metadata_member(
+                    i.filename, i.file_size
+                ):
+                    with contextlib.suppress(ValueError):
+                        plans.append(json.loads(zf.read(i)))
+        return plans
+    with tarfile.open(archive) as tf:
+        for m in tf.getmembers():
+            if m.isfile() and PurePosixPath(m.name).name == "plans.json":
+                if not _metadata_member(m.name, m.size):
+                    continue
+                f = tf.extractfile(m)
+                if f is not None:
+                    with contextlib.suppress(ValueError):
+                        plans.append(json.loads(f.read()))
+    return plans
+
+
+def _folder_has_model(folder: Path) -> bool:
+    return any(any(d.glob("fold_*/*.pth")) for d in _model_dirs(folder.resolve()))
+
+
+def _bundled_archive(folder: Path) -> Path | None:
+    """The one model archive in a folder that holds no unpacked model, else None.
+
+    Model downloads often come as a folder with the weights zip next to a plans
+    file, a training split, a note and a custom trainer ``.py``.
+
+    Raises:
+        ValueError: several archives; the message lists them and asks which one.
+    """
+    if _folder_has_model(folder):
+        return None
+    archives = sorted(
+        f
+        for f in folder.iterdir()
+        if f.is_file() and f.name.lower().endswith(_ARCHIVE_ENDINGS) and not _is_junk((f.name,))
+    )
+    if len(archives) > 1:
+        raise ValueError(
+            f"{folder.name} holds {len(archives)} archives: "
+            f"{', '.join(a.name for a in archives)}. Which one is the model? Call "
+            "install_model with that file as model_path (several folds of one model: "
+            "install them one after the other)."
+        )
+    return archives[0] if archives else None
+
+
+def _python_classes(path: Path) -> list[str] | None:
+    """Class names a .py file defines, read without running it (None: unreadable)."""
+    if path.stat().st_size > _MAX_CODE_BYTES:
+        return None
+    try:
+        tree = ast.parse(path.read_text(errors="replace"))
+    except (SyntaxError, ValueError):
+        return None
+    return sorted({n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)})
+
+
+def _companion_files(folder: Path, archive: Path, models: list[JsonDict]) -> list[JsonDict]:
+    """What each file next to the model archive is, and whether install used it."""
+    trainers = {str(m.get("trainer")) for m in models}
+    inner_plans = _archive_plans(archive)
+    out: list[JsonDict] = []
+    for f in sorted(folder.iterdir()):
+        if f == archive or _is_junk((f.name,)) or f.is_dir():
+            continue
+        name = f.name
+        entry: JsonDict = {"file": name}
+        if name.endswith(".py"):
+            classes = _python_classes(f)
+            entry["kind"] = "python_code"
+            note = (
+                "Python program code shipped with the model. It was not run and is not "
+                "installed: code from a download runs with your permissions, and this "
+                "stack never loads it."
+            )
+            if classes:
+                entry["defines_classes"] = classes[:20]
+                mine = sorted(trainers & set(classes))
+                if mine:
+                    note += (
+                        f" It defines the model's trainer class {mine[0]!r}; predict builds "
+                        "the network with nnU-Net's standard trainer instead (see the "
+                        "model's notes)."
+                    )
+            elif classes is None:
+                note += " It could not be parsed."
+            entry["note"] = note
+        elif name.endswith(".json"):
+            data = _read_json(f) if f.stat().st_size <= _MAX_METADATA_BYTES else {}
+            if "configurations" in data:
+                entry["kind"] = "plans"
+                same = any(
+                    p.get("configurations") == data.get("configurations") for p in inner_plans
+                )
+                entry["same_as_archive_plans"] = same
+                entry["note"] = (
+                    "nnU-Net plans; identical to the plans.json inside the archive, so it "
+                    "is not needed."
+                    if same
+                    else "nnU-Net plans that differ from the plans.json inside the archive. "
+                    "install uses the archive's copy, which belongs to its weights; if the "
+                    "model's documentation says to use this file instead, ask its authors."
+                )
+            elif name == "splits_final.json":
+                entry["kind"] = "training_split"
+                entry["note"] = "Training/validation split; not needed for prediction."
+            elif name == _SOURCE_FILE:
+                entry["kind"] = "source"
+                entry["note"] = "Source record, reported in source_info."
+            else:
+                entry["kind"] = "other"
+                entry["note"] = "Not used by install."
+        elif name in ("SOURCE.md", "SOURCE.txt") or name.lower().startswith("readme"):
+            entry["kind"] = "note"
+            entry["note"] = "A note for the user to read; its text is not passed on."
+        else:
+            entry["kind"] = "other"
+            entry["note"] = "Not used by install."
+        out.append(entry)
+    return out
+
+
+def _install_from_bundle(
+    folder: Path,
+    archive: Path,
+    i_trust_this_source: bool,
+    overwrite: bool,
+    dataset_name: str | None,
+    nnunet_dir: Path | None,
+) -> InstallResult:
+    """install_model for a folder holding one model archive plus other files."""
+    names = _archive_names(archive)
+    base = {PurePosixPath(n).name for n in names}
+    if any(n.endswith(".pth") for n in names) and not {"plans.json", "dataset.json"} <= base:
+        missing = sorted({"plans.json", "dataset.json"} - base)
+        extra = [f.name for f in sorted(folder.iterdir()) if f.suffix in (".json", ".py")]
+        raise ValueError(
+            f"{archive.name} in {folder.name} holds checkpoints but not "
+            f"{' or '.join(missing)}. nnU-Net needs one folder "
+            "<trainer>__<plans>__<configuration>/ with plans.json, dataset.json (labels "
+            "and input channels) and fold_N/checkpoint_*.pth. Files next to the archive: "
+            f"{', '.join(extra) or 'none'}. This tool does not assemble a model from loose "
+            "files (which trainer, configuration and label legend belong together is not "
+            "recorded); ask the model's authors for nnU-Net's export zip, or put the "
+            "files into that layout and install the folder."
+        )
+    result = install_model(
+        archive,
+        i_trust_this_source=i_trust_this_source,
+        overwrite=overwrite,
+        dataset_name=dataset_name,
+        nnunet_dir=nnunet_dir,
+    )
+    companions = _companion_files(folder, archive, result["installed"] + result["inspected"])
+    result["archive_used"] = str(archive)
+    result["companion_files"] = companions
+    result["source"] = str(folder)
+    result["_render"] = result["_render"].replace(
+        "NEXT ACTION:",
+        f"The folder {folder.name} was given; the model was read from the archive "
+        f"{archive.name} in it. Also tell the user what the other files in the folder are "
+        "(companion_files: file, kind, note) -- in particular that every python_code "
+        "file is program code that was neither run nor installed.\nNEXT ACTION:",
+        1,
+    )
+    return result
+
+
 def install_model(
     model_path: Path,
     i_trust_this_source: bool = False,
@@ -776,6 +997,10 @@ def install_model(
     - a single model folder ``<trainer>__<plans>__<cfg>/`` holding ``plans.json``,
       ``dataset.json`` and ``fold_*/checkpoint_*.pth`` (the dataset name is then
       read from plans.json, or pass ``dataset_name``).
+    - a download folder holding **one** model zip/tar next to other files (a plans
+      json, ``splits_final.json``, a note, a custom trainer ``.py``): the archive is
+      installed, and ``companion_files`` says what each other file is. A ``.py`` file
+      is code; it is never run or installed.
 
     One fold is enough, and so is ``checkpoint_best.pth`` alone (predict then needs
     ``checkpoint="checkpoint_best.pth"``). nnU-Net **v1** models (``TaskXXX_...``,
@@ -835,6 +1060,12 @@ def install_model(
             else ""
         )
         raise ValueError(f"{src.name} is neither a .zip / .tar(.gz) archive nor a folder.{hint}")
+    if src.is_dir():
+        bundled = _bundled_archive(src)
+        if bundled is not None:
+            return _install_from_bundle(
+                src, bundled, i_trust_this_source, overwrite, dataset_name, nnunet_dir
+            )
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
     t0 = time.monotonic()

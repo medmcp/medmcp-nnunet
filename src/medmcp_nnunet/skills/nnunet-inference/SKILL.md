@@ -22,8 +22,11 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
      run code" below). First call `install_model` with its path inside the
      workspace and nothing else. It accepts nnU-Net's export zip, a
      `nnUNet_results/DatasetXXX_Name/...` folder (zipped or not), or a single
-     `<trainer>__<plans>__<configuration>` model folder; one fold or only
-     `checkpoint_best.pth` is fine. If it refuses, give the user its message: it
+     `<trainer>__<plans>__<configuration>` model folder, or a download folder
+     with one model zip next to plans / notes / a trainer `.py` (pass the folder;
+     then also tell the user what `companion_files` says, and that a `.py` is
+     program code that was not run); one fold or only `checkpoint_best.pth` is
+     fine. If it refuses, give the user its message: it
      says what is wrong (an nnU-Net **v1** model cannot be used at all; a lone
      `.pth` file is not enough; a broken download must be repeated).
    - **The user only knows a name, DOI or URL**: there is **no download from the
