@@ -24,7 +24,9 @@ Tell the user, briefly, before the first tool call:
 - **Folds.** nnU-Net's protocol is 5-fold cross-validation (folds 0-4), ensembled
   at inference: 5x the training time, the most robust model, and an honest
   validation Dice. A single fold (fold 0) is a reasonable first model. `fold="all"`
-  trains on every case but gives no validation score.
+  trains on every case but gives no validation score. With fewer than 5 cases the
+  5-fold split is impossible: `create_dataset` warns and `start_training` refuses
+  folds 0-4, so offer `fold="all"` or more cases.
 - **GPU memory.** The default planner and ResEnc M target 8 GB of VRAM; ResEnc L
   24 GB, ResEnc XL 40 GB. Other GPU work (the local LLM,
   other stacks) competes for it. One training at a time.

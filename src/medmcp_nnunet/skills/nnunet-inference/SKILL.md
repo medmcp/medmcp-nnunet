@@ -109,6 +109,13 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
 - **Field of view**: `predict` compares each image's extent (size x spacing
   from the header) with the median training image size in plans.json and adds
   a caveat when an extent is below half of it. It does not refuse to run.
+- **Wrong modality**: `predict` warns when the intensities contradict the model's
+  channel (an image with CT air values for an MR channel, or no value below -50 for a
+  CT channel). Show the warning; the segmentation is then probably meaningless.
+- **Refused inputs**: a DICOM folder (convert to NIfTI first), a 4D file (split it
+  into one file per channel), a 2D image for a 3D model, channels of one case on
+  different voxel grids, and images with NaN values. Relay the message; it says what
+  to change.
 - **Several cases at once** go in one `predict` call. The model also stays loaded
   for 10 minutes after a call (`model_reused` in the result), so a follow-up call
   with the same model starts at once. Very large batches can hit the tool timeout
