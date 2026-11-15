@@ -43,6 +43,7 @@ from medmcp_nnunet.tools._paths import (
     resolve_dirs,
 )
 from medmcp_nnunet.tools._proc import SMAUGLAB_TRAINER, child_env, read_tail
+from medmcp_nnunet.tools.dataset import MIN_CASES_FOR_CV
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
 JsonDict = dict[str, Any]
@@ -494,6 +495,7 @@ def prepare_start(
     fold = str(fold).strip()
     if fold not in {"0", "1", "2", "3", "4", "all"} and not fold.isdigit():
         raise ValueError(f"fold must be 0-4 or 'all', got {fold!r}")
+    _check_enough_cases_for_fold(dirs, name, fold)
     if pretrained_weights is not None and not Path(pretrained_weights).is_file():
         raise FileNotFoundError(f"pretrained_weights not found: {pretrained_weights}")
     _check_epochs(num_epochs)
@@ -544,6 +546,28 @@ def _smauglab_config_file(value: str) -> Path:
         f"No SmaugLab config {value!r}: use 'paper', 'default', a path to a JSON config, "
         f"or one of SmaugLab's shipped configs: {', '.join(available)}"
     )
+
+
+def _check_enough_cases_for_fold(dirs: NnunetDirs, dataset: str, fold: str) -> None:
+    """Refuse a cross-validation fold that nnU-Net cannot split.
+
+    Without a ``splits_final.json``, nnU-Net builds a 5-fold split with sklearn's
+    KFold when training starts, which raises for fewer than 5 cases -- in the
+    background job, after the call returned. Counted from the raw ``labelsTr``.
+    """
+    if fold == "all" or (dirs.preprocessed / dataset / "splits_final.json").is_file():
+        return
+    labels_tr = dirs.raw / dataset / "labelsTr"
+    if not labels_tr.is_dir():
+        return
+    n = sum(1 for p in labels_tr.iterdir() if p.is_file() and not p.name.startswith("."))
+    if 0 < n < MIN_CASES_FOR_CV:
+        raise ValueError(
+            f"{dataset} has only {n} training case(s); nnU-Net's 5-fold cross-validation "
+            f"needs at least {MIN_CASES_FOR_CV}, so fold {fold} would fail when the job "
+            "starts. Train with fold='all' (every case, no validation split; the Dice it "
+            "reports is on training data) or add cases."
+        )
 
 
 def _check_epochs(num_epochs: int | None) -> None:
