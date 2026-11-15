@@ -2,10 +2,10 @@
 
 import re
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from medmcp_nnunet.tools import _jobs, _worker
-from medmcp_nnunet.tools._paths import image_stem, resolve_dirs
+from medmcp_nnunet.tools._paths import check_input_file, image_stem, resolve_dirs
 from medmcp_nnunet.tools.models import describe_model, require_trusted, resolve_model_dir
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
@@ -46,8 +46,8 @@ class PredictResult(TypedDict):
 SMALL_FOV_RATIO = 0.5
 
 
-def _input_fov_mm(path: str) -> list[float] | None:
-    """Field of view of an image in mm (size times spacing), from its header only."""
+def _header(path: str) -> dict[str, Any] | None:
+    """Size, spacing and components of an image from its header, or None if unreadable."""
     import SimpleITK as sitk  # noqa: N813
 
     reader: Any = sitk.ImageFileReader()  # SimpleITK's stubs leave these untyped
@@ -56,9 +56,107 @@ def _input_fov_mm(path: str) -> list[float] | None:
         reader.ReadImageInformation()
     except RuntimeError:
         return None
-    size: tuple[int, ...] = tuple(reader.GetSize())
-    spacing: tuple[float, ...] = tuple(reader.GetSpacing())
-    return [round(n * sp, 1) for n, sp in zip(size, spacing, strict=True)]
+    return {
+        "size": [int(n) for n in reader.GetSize()],
+        "spacing": [float(v) for v in reader.GetSpacing()],
+        "components": int(reader.GetNumberOfComponents()),
+    }
+
+
+def _input_fov_mm(path: str) -> list[float] | None:
+    """Field of view of an image in mm (size times spacing), from its header only."""
+    head = _header(path)
+    if head is None:
+        return None
+    return [round(n * sp, 1) for n, sp in zip(head["size"], head["spacing"], strict=True)]
+
+
+def check_inputs(cases: list[list[str]], channels: list[str], model_dims: int | None) -> None:
+    """Refuse inputs nnU-Net would crash on or silently mis-segment, saying what to change.
+
+    From the headers only: a 4D file where the model wants one 3D file per channel, a
+    2D image for a 3D model, an RGB/vector image, and channels of one case on
+    different voxel grids. Unreadable headers are left to nnU-Net.
+
+    Raises:
+        ValueError: the first problem found.
+    """
+    for i, case in enumerate(cases):
+        heads = [_header(p) for p in case]
+        for ch, (path, head) in enumerate(zip(case, heads, strict=True)):
+            if head is None:
+                continue
+            name = Path(path).name
+            dims = len(head["size"])
+            if dims == 4:
+                raise ValueError(
+                    f"case {i}: {name} is 4D with {head['size'][3]} volumes, but the model "
+                    f"expects {len(channels)} 3D file(s), one per channel {channels}. Split "
+                    "the volumes into separate files and pass the ones the model needs, in "
+                    "that order."
+                )
+            if dims == 2 and model_dims == 3:
+                raise ValueError(
+                    f"case {i}: {name} is a 2D image, but this is a 3D model. Give it the 3D "
+                    "volume, or use a model trained on 2D images."
+                )
+            if head["components"] != 1:
+                raise ValueError(
+                    f"case {i}: {name} has {head['components']} components per voxel (RGB or "
+                    "vector image); the model expects one grey value per voxel."
+                )
+            first = heads[0]
+            if ch and first is not None and head["size"] != first["size"]:
+                raise ValueError(
+                    f"case {i}: channel {ch} ({channels[ch]!r}, {name}) has shape "
+                    f"{head['size']} but channel 0 ({channels[0]!r}) has {first['size']}. All "
+                    "channels of a case must share one voxel grid: register/resample them "
+                    "onto the first channel first."
+                )
+
+
+#: A CT in Hounsfield units has air at about -1000; MR and most other images have no
+#: values this low.
+_HU_AIR_BELOW = -500.0
+#: No voxel below this: not a CT in Hounsfield units (air and padding are far lower).
+_CT_MIN_ABOVE = -50.0
+
+
+def modality_warnings(
+    channels: list[dict[str, Any]], intensity: list[list[dict[str, float]]]
+) -> list[str]:
+    """Warn when an input's intensities do not fit the model channel's modality.
+
+    nnU-Net normalises a channel the way the model was trained (``CTNormalization``
+    expects Hounsfield units; everything else is z-scored per image), so a CT fed to
+    an MR model or an MR fed to a CT model runs without error and gives a meaningless
+    segmentation. Only the clear cases are flagged: a CT channel without any value
+    below -50 (no air), and a non-CT channel whose image goes down to CT's air values.
+    """
+    out: list[str] = []
+    for i, case in enumerate(intensity):
+        for ch, stats in enumerate(case):
+            if ch >= len(channels) or not stats:
+                continue
+            spec = channels[ch]
+            name = str(spec.get("name", ch))
+            is_ct = spec.get("normalization") == "CTNormalization"
+            lo = float(stats.get("min", 0.0))
+            if is_ct and lo > _CT_MIN_ABOVE:
+                out.append(
+                    f"case {i}: channel {name!r} of this model is a CT (Hounsfield units), but "
+                    f"the image's lowest value is {lo:g}; a CT has air at about -1000. It does "
+                    "not look like a CT, so the segmentation is probably meaningless: check "
+                    "the input or use a model for this modality."
+                )
+            elif not is_ct and float(stats.get("p01", 0.0)) < _HU_AIR_BELOW:
+                out.append(
+                    f"case {i}: the image looks like a CT (values down to {lo:g}, as air in "
+                    f"Hounsfield units), but the model's channel {name!r} is not a CT channel. "
+                    "The segmentation is probably meaningless: check the input or use a CT "
+                    "model."
+                )
+    return out
 
 
 def fov_caveats(cases: list[list[str]], training_fov: list[float] | None) -> list[str]:
@@ -223,11 +321,13 @@ def predict(
             )
         resolved = [str(Path(c).resolve()) for c in chans]
         for p in resolved:
-            if not Path(p).is_file():
-                raise FileNotFoundError(f"Input not found: {p}")
+            check_input_file(p)
         cases.append(resolved)
     if not cases:
         raise ValueError("no images given")
+    patch: object = info["expected_input"].get("patch_size")
+    model_dims = len(cast("list[object]", patch)) if isinstance(patch, list) else None
+    check_inputs(cases, channels, model_dims)
 
     ckpt_folds = [f["fold"] for f in info["folds"] if checkpoint in f["checkpoints"]]
     use_folds = [str(f) for f in folds] if folds else ckpt_folds
@@ -253,21 +353,28 @@ def predict(
     # While a training job runs, let the worker exit after this call so it does not
     # keep GPU memory the training needs.
     training_active = dirs is not None and bool(_jobs.active_jobs(dirs))
-    result = _worker.predict_worker.call(
-        {
-            "model_dir": str(mdir),
-            "folds": use_folds,
-            "checkpoint": checkpoint,
-            "cases": cases,
-            "outputs": outputs,
-            "device": device,
-            "use_mirroring": use_mirroring,
-            "tile_step_size": tile_step_size,
-            "save_probabilities": save_probabilities,
-        },
-        env=dirs.env() if dirs is not None else None,
-        one_shot=training_active,
-    )
+    try:
+        result = _worker.predict_worker.call(
+            {
+                "model_dir": str(mdir),
+                "folds": use_folds,
+                "checkpoint": checkpoint,
+                "cases": cases,
+                "outputs": outputs,
+                "device": device,
+                "use_mirroring": use_mirroring,
+                "tile_step_size": tile_step_size,
+                "save_probabilities": save_probabilities,
+            },
+            env=dirs.env() if dirs is not None else None,
+            one_shot=training_active,
+        )
+    except _worker.WorkerError as exc:
+        # The runner's own refusals (ValueError) reach the user without the traceback.
+        first = str(exc).split("\n--- output tail ---", 1)[0]
+        if first.startswith("ValueError: "):
+            raise ValueError(first[len("ValueError: ") :]) from None
+        raise
     written: list[str] = list(result.get("outputs", []))
     if len(written) != len(cases):
         raise RuntimeError(f"nnU-Net wrote {len(written)} of {len(cases)} segmentations")
@@ -284,6 +391,9 @@ def predict(
             "the CPU (slow); say so."
         )
     warnings = channel_warnings(channels, cases)
+    warnings += modality_warnings(
+        list(info["expected_input"].get("channels", [])), list(result.get("intensity", []))
+    )
     fallback = result.get("trainer_fallback")
     if fallback:
         warnings.append(

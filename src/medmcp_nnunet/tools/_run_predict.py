@@ -147,6 +147,19 @@ def _predictor(req: JsonDict, device: str):
     return pred, reused
 
 
+def _intensity(path: str) -> dict[str, float]:
+    """Lowest value and 1st percentile of an image (for the modality plausibility check)."""
+    import numpy as np
+    import SimpleITK as sitk  # noqa: N813
+
+    arr = sitk.GetArrayFromImage(sitk.ReadImage(path))
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return {}
+    sample = finite.ravel()[:: max(1, finite.size // 1_000_000)]
+    return {"min": float(finite.min()), "p01": float(np.percentile(sample, 1))}
+
+
 def _predict(req: JsonDict) -> JsonDict:
     # Chunk regions change shape from image to image; expandable segments keep the
     # caching allocator from fragmenting over them. Read at CUDA initialization.
@@ -161,12 +174,23 @@ def _predict(req: JsonDict) -> JsonDict:
     loaded = time.monotonic()
     ending = pred.dataset_json["file_ending"]
     pre = pred.configuration_manager.preprocessor_class(verbose=False)
-    written, plans, exports = [], [], []
+    import numpy as np
+
+    written, plans, exports, intensity = [], [], [], []
     try:
         for files, final in zip(req["cases"], req["outputs"], strict=True):
             data, _, props = pre.run_case(
                 files, None, pred.plans_manager, pred.configuration_manager, pred.dataset_json
             )
+            if not np.isfinite(data).all():
+                # nnU-Net would z-score the whole image to NaN and write an empty mask.
+                raise ValueError(
+                    f"{Path(files[0]).name} (or another channel of this case) contains NaN or "
+                    "infinite values, which nnU-Net cannot normalise: the result would be an "
+                    "empty or meaningless mask. Replace them (e.g. with 0 or the background "
+                    "value) and predict again."
+                )
+            intensity.append([_intensity(f) for f in files])
             logits = pred.predict_logits_from_preprocessed_data(torch.from_numpy(data))
             del data
             # Write under a hidden name and rename, so an interrupted call never
@@ -196,6 +220,8 @@ def _predict(req: JsonDict) -> JsonDict:
         # Per case: "gpu", "chunked:<n>" or "cpu" (where the logits were accumulated),
         # and where resampling + argmax ran.
         "accumulation": plans,
+        # Per case and channel: lowest value and 1st percentile of the input.
+        "intensity": intensity,
         "export_device": exports,
         "load_sec": round(loaded - t0, 2),
         "predict_sec": round(time.monotonic() - loaded, 2),
