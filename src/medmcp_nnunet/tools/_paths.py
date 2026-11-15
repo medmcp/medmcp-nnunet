@@ -232,3 +232,21 @@ def image_ending(path: Path) -> str:
     if name.endswith(".nii.gz"):
         return ".nii.gz"
     return path.suffix.lower()
+
+
+def check_input_file(path: str | Path) -> None:
+    """Refuse an input that is not an image file, saying what to do instead.
+
+    Raises:
+        ValueError: ``path`` is a folder (typically a DICOM series).
+        FileNotFoundError: ``path`` does not exist.
+    """
+    p = Path(path)
+    if p.is_dir():
+        raise ValueError(
+            f"{p} is a folder (a DICOM series?), not an image file. nnU-Net reads image "
+            "files (NIfTI .nii.gz, .nrrd, .mha): convert the series to NIfTI first, then "
+            "pass the .nii.gz file."
+        )
+    if not p.is_file():
+        raise FileNotFoundError(f"Input not found: {p}")

@@ -91,13 +91,13 @@ def test_label_values_out_of_range(dirs: NnunetDirs, tmp_path: Path) -> None:
     assert any("label values [2]" in e for e in r["errors"])
 
 
-def test_geometry_mismatch_is_a_warning(dirs: NnunetDirs, tmp_path: Path) -> None:
-    """Different spacing between image and label warns but does not block."""
+def test_spacing_mismatch_is_an_error(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """Different spacing between image and label blocks, as nnU-Net's integrity check would."""
     images, labels = _cases(tmp_path / "in", n=1)
     _write(Path(images[0][0]), np.zeros((6, 7, 8), dtype=np.float32), spacing=(2.0, 1.0, 1.0))
     r = create_dataset(7, "Geo", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
-    assert r["created"]
-    assert any("geometry" in w for w in r["warnings"])
+    assert not r["created"]
+    assert any("spacing" in e for e in r["errors"])
 
 
 @pytest.mark.parametrize(
@@ -106,7 +106,7 @@ def test_geometry_mismatch_is_a_warning(dirs: NnunetDirs, tmp_path: Path) -> Non
         ({"dataset_id": 0}, "between 1 and 999"),
         ({"dataset_name": "bad name"}, "dataset_name"),
         ({"label_names": ["fg", "bg"]}, "background"),
-        ({"channel_names": ["T1", "T2"]}, "channel"),
+        ({"channel_names": ["T1", "T2", "DWI"], "images": [["a", "b"], ["a", "b"]]}, "channel"),
         ({"labels": []}, "labels"),
     ],
 )
@@ -127,6 +127,14 @@ def test_argument_validation(
     args.update(kwargs)
     with pytest.raises(ValueError, match=match):
         create_dataset(**args)
+
+
+def test_one_3d_file_for_two_channels(dirs: NnunetDirs, tmp_path: Path) -> None:
+    """A single file per case for two channels must be 4D; a 3D one is reported."""
+    images, labels = _cases(tmp_path / "in", n=1)
+    r = create_dataset(8, "X", images, labels, ["T1", "T2"], LABELS, nnunet_dir=dirs.root)
+    assert not r["created"]
+    assert "one file for 2 channels" in r["errors"][0]
 
 
 def test_missing_file_and_id_clash(dirs: NnunetDirs, tmp_path: Path) -> None:

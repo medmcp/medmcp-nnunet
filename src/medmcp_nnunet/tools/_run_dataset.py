@@ -41,6 +41,38 @@ def _close(a: list[float], b: list[float]) -> bool:
     return len(a) == len(b) and bool(np.allclose(a, b, atol=_ATOL, rtol=1e-3))
 
 
+def _spacing_equal(a: list[float], b: list[float]) -> bool:
+    """nnU-Net's own test (np.allclose, default tolerances): it refuses anything else."""
+    return len(a) == len(b) and bool(np.allclose(a, b))
+
+
+def _fmt(values: list[float]) -> str:
+    return "[" + ", ".join(f"{v:g}" for v in values) + "]"
+
+
+def _first3(info: JsonDict) -> JsonDict:
+    """Geometry of the first three axes (the per-volume geometry of a 4D file)."""
+    d = info["dim"]
+    direction = info["direction"]
+    if d == 4:  # 4x4 matrix, keep the spatial 3x3 block
+        direction = [direction[r * 4 + c] for r in range(3) for c in range(3)]
+    return {
+        **info,
+        "size": info["size"][:3],
+        "spacing": info["spacing"][:3],
+        "origin": info["origin"][:3],
+        "direction": direction,
+    }
+
+
+def _split_4d(src: str, dsts: list[Path]) -> None:
+    img = sitk.ReadImage(src)
+    size = list(img.GetSize())
+    for i, dst in enumerate(dsts):
+        vol = sitk.Extract(img, [*size[:3], 0], [0, 0, 0, i])
+        sitk.WriteImage(vol, str(dst), True)
+
+
 def _place(src: str, dst: Path, mode: str) -> None:
     if dst.exists() or dst.is_symlink():
         dst.unlink()
@@ -64,6 +96,8 @@ def _build(req: JsonDict) -> JsonDict:
     sizes: list[list[int]] = []
     spacings: list[list[float]] = []
 
+    n_channels = len(channel_names)
+    found_values: set[int] = set()
     for case in cases:
         cid = case["case_id"]
         try:
@@ -72,22 +106,61 @@ def _build(req: JsonDict) -> JsonDict:
         except Exception as exc:
             errors.append(f"{cid}: cannot read: {exc}")
             continue
-        for ch, info in zip(channel_names, infos, strict=True):
+        if len(infos) == 1 and n_channels > 1:
+            # One 4D file holding every channel (MSD layout): split when writing.
+            info = infos[0]
+            n_vol = info["size"][3] if info["dim"] == 4 else 1
+            if n_vol != n_channels:
+                errors.append(
+                    f"{cid}: one file for {n_channels} channels {channel_names}, but "
+                    f"{Path(case['images'][0]).name} is {info['dim']}D"
+                    + (f" with {n_vol} volumes" if info["dim"] == 4 else "")
+                    + f". Pass one file per channel, or a 4D file with {n_channels} volumes."
+                )
+                continue
+            case["split_4d"] = True
+            infos = [_first3(info)] * n_channels
+        for ch, path, info in zip(channel_names, case["images"] * n_channels, infos, strict=False):
+            if info["dim"] == 4 and not case.get("split_4d"):
+                n_vol = info["size"][3]
+                errors.append(
+                    f"{cid}/{ch}: {Path(path).name} is 4D with {n_vol} volumes; nnU-Net needs "
+                    "one 3D file per channel. If the volumes are channels (e.g. T2 and ADC), "
+                    f"pass {n_vol} channel_names and the file is split automatically; "
+                    "otherwise extract the volume you want first."
+                )
+                continue
             if info["components"] != 1:
                 errors.append(
-                    f"{cid}/{ch}: has {info['components']} components; "
+                    f"{cid}/{ch}: has {info['components']} components (RGB or vector image); "
                     "one scalar channel per file expected"
                 )
             if info["size"] != linfo["size"]:
-                errors.append(f"{cid}/{ch}: shape {info['size']} != label shape {linfo['size']}")
-            elif not (
-                _close(info["spacing"], linfo["spacing"])
-                and _close(info["origin"], linfo["origin"])
-                and _close(info["direction"], linfo["direction"])
-            ):
-                warnings.append(
-                    f"{cid}/{ch}: geometry (spacing/origin/direction) differs from the label"
+                errors.append(
+                    f"{cid}/{ch}: shape {info['size']} != label shape {linfo['size']}. Every "
+                    "channel must lie on the label's voxel grid: register/resample this "
+                    "channel onto the label (or the label onto it) first."
                 )
+            elif not _spacing_equal(info["spacing"], linfo["spacing"]):
+                errors.append(
+                    f"{cid}/{ch}: spacing {_fmt(info['spacing'])} differs from the label's "
+                    f"{_fmt(linfo['spacing'])} although the shapes match; nnU-Net refuses "
+                    "this. Fix the header of the wrong file, or resample the label onto the "
+                    "image (nearest neighbour)."
+                )
+            else:
+                which = [
+                    name
+                    for name, key in (("origin", "origin"), ("direction", "direction"))
+                    if not _close(info[key], linfo[key])
+                ]
+                if which:
+                    warnings.append(
+                        f"{cid}/{ch}: {' and '.join(which)} differ from the label's. nnU-Net "
+                        "trains on the voxel arrays and only warns; check in the viewer that "
+                        "the label lies on the image (a flipped axis would teach a wrong "
+                        "segmentation)."
+                    )
         if infos and any(i["dim"] != infos[0]["dim"] for i in infos):
             errors.append(f"{cid}: channels have different dimensionality")
         try:
@@ -99,6 +172,7 @@ def _build(req: JsonDict) -> JsonDict:
         if not np.all(np.equal(np.mod(values, 1), 0)):
             errors.append(f"{cid}: label map has non-integer values")
             continue
+        found_values.update(int(v) for v in values)
         bad = [int(v) for v in values if v < 0 or v >= n_labels]
         if bad:
             errors.append(
@@ -113,6 +187,17 @@ def _build(req: JsonDict) -> JsonDict:
         if len(errors) > 50:
             break
 
+    if any(v < 0 or v >= n_labels for v in found_values):
+        vals = sorted(found_values)
+        shown = ", ".join(map(str, vals[:40])) + (" ..." if len(vals) > 40 else "")
+        errors.insert(
+            0,
+            f"The label maps contain the values {{{shown}}} ({len(vals)} distinct), but "
+            f"label_names has {n_labels} entries (values 0..{n_labels - 1}). nnU-Net needs "
+            "consecutive values 0..N-1, one name per value: relabel the maps to consecutive "
+            "values (or merge the classes you do not need), or name every value in "
+            "label_names if they are already consecutive.",
+        )
     missing = [label_names[i] for i in range(1, n_labels) if label_counts[i] == 0]
     if missing and not errors:
         warnings.append(f"labels never present in any case: {missing}")
@@ -128,8 +213,14 @@ def _build(req: JsonDict) -> JsonDict:
     mode = req.get("copy_mode", "copy")
     for case in cases:
         cid = case["case_id"]
-        for i, src in enumerate(case["images"]):
-            _place(src, images_tr / f"{cid}_{i:04d}{ending}", mode)
+        if case.get("split_4d"):  # written as new files, also in symlink mode
+            _split_4d(
+                case["images"][0],
+                [images_tr / f"{cid}_{i:04d}{ending}" for i in range(n_channels)],
+            )
+        else:
+            for i, src in enumerate(case["images"]):
+                _place(src, images_tr / f"{cid}_{i:04d}{ending}", mode)
         _place(case["label"], labels_tr / f"{cid}{ending}", mode)
 
     dataset_json = {

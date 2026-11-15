@@ -3,11 +3,13 @@
 import json
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
 
 from medmcp_nnunet.tools._paths import (
     DATASET_RE,
+    check_input_file,
     find_dataset_name,
     image_ending,
     image_stem,
@@ -35,7 +37,10 @@ _SUPPORTED_ENDINGS = (".nii.gz", ".nii", ".nrrd", ".mha", ".gipl")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]*$")
 _CASE_RE = re.compile(r"[^A-Za-z0-9_\-]+")
 # Trailing label-file suffixes stripped from derived case ids (see _case_ids).
-_LABEL_SUFFIX = re.compile(r"(?:[_\-](?:seg|dseg|segmentation|label|labels|mask|gt))+$", re.I)
+_LABEL_SUFFIX = re.compile(r"(?:[_\-](?:seg|dseg|segmentation|label|labels|mask|msk|gt))+$", re.I)
+#: nnU-Net's default split is a 5-fold cross-validation (sklearn KFold), which fails
+#: with fewer cases than folds.
+MIN_CASES_FOR_CV = 5
 
 
 class CreateDatasetResult(TypedDict):
@@ -65,6 +70,7 @@ class PlanResult(TypedDict):
     preprocessed_configurations: list[str]
     elapsed_sec: float
     log: str
+    warnings: list[str]
     _render: str
 
 
@@ -94,6 +100,10 @@ def _case_ids(images: list[list[str]], labels: list[str], given: list[str] | Non
             if ids and all(i.endswith("_0000") for i in ids):
                 ids = [i[:-5] for i in ids]
             ids = [_LABEL_SUFFIX.sub("", i) for i in ids]
+        if len(set(ids)) != len(ids) or not all(ids):
+            # One folder per case with the same file names (case_00001/imaging.nii.gz
+            # and segmentation.nii.gz, as in KiTS): the folder is the case.
+            ids = [_clean_id(Path(lab).parent.name) for lab in labels]
     if len(set(ids)) != len(ids) or not all(ids):
         raise ValueError(
             "Could not derive unique case ids from the file names; pass case_ids explicitly."
@@ -114,7 +124,11 @@ def _images_in(folder: Path) -> list[Path]:
 
 
 def _names_from_json(meta: JsonDict) -> tuple[list[str] | None, list[str] | None]:
-    """Channel and label names from an MSD or nnU-Net v2 ``dataset.json``."""
+    """Channel and label names from an MSD or nnU-Net v2 ``dataset.json``.
+
+    Raises:
+        ValueError: the legend's values are not consecutive (nnU-Net needs 0..N-1).
+    """
     channels: list[str] | None = None
     channels_raw: object = meta.get("channel_names") or meta.get("modality")
     if isinstance(channels_raw, dict) and channels_raw:
@@ -131,9 +145,18 @@ def _names_from_json(meta: JsonDict) -> tuple[list[str] | None, list[str] | None
             elif isinstance(v, int):  # nnU-Net v2: {"background": 0, "anterior": 1}
                 pairs.append((v, str(k)))
         pairs.sort()
-        if pairs and [v for v, _ in pairs] == list(range(len(pairs))):
+        values = [v for v, _ in pairs]
+        if pairs and values == list(range(len(pairs))):
             labels = [name for _, name in pairs]
             labels[0] = "background"
+        elif pairs:
+            raise ValueError(
+                f"dataset.json's labels have the values {values}, which are not consecutive; "
+                f"nnU-Net needs 0..{len(values) - 1}. Relabel the label maps so the values are "
+                "consecutive (e.g. "
+                + ", ".join(f"{v}->{i}" for i, v in enumerate(values) if v != i)
+                + ") and pass label_names in that order."
+            )
     return channels, labels
 
 
@@ -164,13 +187,36 @@ def _cases_from_folder(
         if match:
             by_case.setdefault(match["case"], {})[int(match["ch"])] = img
         plain[stem] = img
+    channels: list[str] | None = None
+    names: list[str] | None = None
+    meta_path = source_dir / "dataset.json"
+    if meta_path.is_file():
+        try:
+            meta: object = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        if isinstance(meta, dict):
+            channels, names = _names_from_json(cast("JsonDict", meta))
     images: list[list[str] | str] = []
     labels: list[str] = []
     missing: list[str] = []
+    bad_channels: list[str] = []
     for lab in label_files:
         case = image_stem(lab)
         if case in by_case:
             chans = by_case[case]
+            if (channels is not None and len(channels) > 1) or len(chans) > 1:
+                want = set(range(len(channels))) if channels else set(range(max(chans) + 1))
+                lost = sorted(want - set(chans))
+                extra = sorted(set(chans) - want)
+                if lost or extra:
+                    bad_channels.append(
+                        f"{case}: "
+                        + (f"missing {', '.join(f'{case}_{i:04d}' for i in lost)}" if lost else "")
+                        + ("; " if lost and extra else "")
+                        + (f"extra {', '.join(f'{case}_{i:04d}' for i in extra)}" if extra else "")
+                    )
+                    continue
             images.append([str(chans[i]) for i in sorted(chans)])
         elif case in plain:
             images.append([str(plain[case])])
@@ -182,16 +228,13 @@ def _cases_from_folder(
         raise ValueError(
             f"{len(missing)} label file(s) have no image in {images_dir}: {missing[:5]}"
         )
-    channels: list[str] | None = None
-    names: list[str] | None = None
-    meta_path = source_dir / "dataset.json"
-    if meta_path.is_file():
-        try:
-            meta: object = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-        if isinstance(meta, dict):
-            channels, names = _names_from_json(cast("JsonDict", meta))
+    if bad_channels:
+        n = len(channels) if channels else "the same number of"
+        raise ValueError(
+            f"Every case needs {n} channel files (<case>_0000, <case>_0001, ...); "
+            f"{len(bad_channels)} case(s) differ: {'; '.join(bad_channels[:10])}. Add the "
+            "missing files or remove the extra ones (or leave those cases out)."
+        )
     return images, labels, channels, names
 
 
@@ -268,6 +311,19 @@ def create_dataset(
         if images or labels:
             raise ValueError("pass either source_dir or images and labels, not both")
         images, labels, json_channels, json_labels = _cases_from_folder(Path(source_dir))
+        if (
+            channel_names
+            and json_channels
+            and list(channel_names) != json_channels
+            and sorted(channel_names) == sorted(json_channels)
+        ):
+            raise ValueError(
+                f"channel_names {list(channel_names)} reorders the channels of "
+                f"{source_dir}/dataset.json {json_channels}: there, file _0000 is "
+                f"{json_channels[0]!r}. Files are taken in dataset.json's order, so this "
+                "would train on mislabelled channels. Leave channel_names out, or pass them "
+                f"in dataset.json's order {json_channels}."
+            )
         channel_names = channel_names or json_channels
         label_names = label_names or json_labels
         if not channel_names or not label_names:
@@ -292,26 +348,37 @@ def create_dataset(
     cases_in: list[list[str]] = []
     for i, case in enumerate(images):
         chans = [case] if isinstance(case, str) else list(case)
-        if len(chans) != len(channel_names):
+        # One 4D file for several channels (MSD's layout) is split by the runner,
+        # which checks that it holds one volume per channel.
+        if len(chans) != len(channel_names) and len(chans) != 1:
             raise ValueError(
-                f"case {i} has {len(chans)} channel file(s) but channel_names has "
-                f"{len(channel_names)}"
+                f"case {i} ({labels[i] if i < len(labels) else '?'}) has {len(chans)} channel "
+                f"file(s) but channel_names has {len(channel_names)}: {list(channel_names)}"
             )
         cases_in.append([str(Path(c).resolve()) for c in chans])
     label_paths = [str(Path(lab).resolve()) for lab in labels]
     for p in [p for c in cases_in for p in c] + label_paths:
-        if not Path(p).is_file():
-            raise FileNotFoundError(f"Input not found: {p}")
-    endings = {image_ending(Path(p)) for c in cases_in for p in c} | {
-        image_ending(Path(p)) for p in label_paths
-    }
-    if len(endings) != 1:
+        check_input_file(p)
+    all_files = [p for c in cases_in for p in c] + label_paths
+    ending_count = Counter(image_ending(Path(p)) for p in all_files)
+    unsupported = sorted(e for e in ending_count if e not in _SUPPORTED_ENDINGS)
+    if unsupported:
         raise ValueError(
-            f"All images and labels must share one file format; found {sorted(endings)}"
+            f"nnU-Net cannot read {', '.join(unsupported)} files (supported: "
+            f"{', '.join(_SUPPORTED_ENDINGS)}). Convert them to .nii.gz first (for .mhd/.raw, "
+            ".mha keeps the same MetaImage data in one file)."
         )
-    ending = endings.pop()
-    if ending not in _SUPPORTED_ENDINGS:
-        raise ValueError(f"Unsupported file format {ending}; use one of {_SUPPORTED_ENDINGS}")
+    if len(ending_count) != 1:
+        # The most common format wins; on a tie the compressed NIfTI.
+        (main, _), *rest = sorted(
+            ending_count.items(), key=lambda kv: (kv[1], kv[0] == ".nii.gz"), reverse=True
+        )
+        raise ValueError(
+            f"All images and labels must share one file format (nnU-Net reads one ending per "
+            f"dataset); found {dict(ending_count)}. Convert the {', '.join(e for e, _ in rest)} "
+            f"files to {main} first."
+        )
+    ending = next(iter(ending_count))
     ids = _case_ids(cases_in, label_paths, case_ids)
 
     dirs = resolve_dirs(nnunet_dir)
@@ -345,6 +412,14 @@ def create_dataset(
         },
     )
     created = bool(result.get("created"))
+    warnings = list(result.get("warnings", []))
+    if created and len(ids) < MIN_CASES_FOR_CV:
+        warnings.insert(
+            0,
+            f"Only {len(ids)} case(s): nnU-Net's 5-fold cross-validation needs at least "
+            f"{MIN_CASES_FOR_CV}, so train with fold='all' (every case, no validation split) "
+            "or add cases.",
+        )
     render = "DISPLAY RULES:\n" + (
         "Report: dataset, dataset_dir, num_cases, channel_names, label_names, "
         "median_shape_xyz, median_spacing_xyz and label_voxel_counts. List warnings.\n"
@@ -365,9 +440,29 @@ def create_dataset(
         "median_spacing_xyz": list(result.get("median_spacing", [])),
         "label_voxel_counts": dict(result.get("label_voxel_counts", {})),
         "errors": list(result.get("errors", [])),
-        "warnings": list(result.get("warnings", [])),
+        "warnings": warnings,
         "_render": render,
     }
+
+
+def integrity_errors(log_path: Path, limit: int = 5) -> list[str]:
+    """nnU-Net's ``Error: ...`` blocks from a verify_dataset_integrity log, one per entry."""
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        if line.startswith("Error:"):
+            block = [line.strip()]
+            for nxt in lines[i + 1 : i + 6]:
+                if not nxt.strip() or nxt.startswith(("Error:", "Traceback", "Warning")):
+                    break
+                block.append(nxt.strip())
+            out.append(" ".join(block))
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _summarise_plans(plans_file: Path) -> dict[str, dict[str, Any]]:
@@ -462,12 +557,23 @@ def plan_and_preprocess(
         dirs.preprocessed / name / f"plan_and_preprocess_{time.strftime('%Y%m%d_%H%M%S')}.log"
     )
     t0 = time.monotonic()
-    run_runner(
-        "medmcp_nnunet.tools._run_cli",
-        {"entry": "plan_and_preprocess", "argv": args},
-        env=dirs.env(),
-        log_path=log_path,
-    )
+    try:
+        run_runner(
+            "medmcp_nnunet.tools._run_cli",
+            {"entry": "plan_and_preprocess", "argv": args},
+            env=dirs.env(),
+            log_path=log_path,
+        )
+    except RuntimeError as exc:
+        found = integrity_errors(log_path)
+        if not found:
+            raise
+        raise RuntimeError(
+            f"nnU-Net's dataset check failed for {name} ({len(found)} problem(s) shown):\n- "
+            + "\n- ".join(found)
+            + "\nFix these files (or rebuild the dataset with create_dataset, which checks "
+            f"them first) and run plan_and_preprocess again. Full log: {log_path}"
+        ) from exc
     elapsed = round(time.monotonic() - t0, 1)
     plans_id = PLANS_FOR_PLANNER[planner]
     plans_file = dirs.preprocessed / name / f"{plans_id}.json"
@@ -478,11 +584,24 @@ def plan_and_preprocess(
     summary = _summarise_plans(plans_file)
     plans: JsonDict = json.loads(plans_file.read_text())
     done: list[str] = []
+    warnings: list[str] = []
+    planned: dict[str, Any] = dict(plans.get("configurations", {}))
     for c in configs:
-        cfg: JsonDict = dict(dict(plans.get("configurations", {})).get(c, {}))
+        cfg: JsonDict = dict(planned.get(c, {}))
         data_id = cfg.get("data_identifier")
         if data_id and (dirs.preprocessed / name / str(data_id)).is_dir():
             done.append(c)
+        elif c not in planned:
+            why = (
+                " nnU-Net plans 3d_lowres (and the cascade) only for images much larger than "
+                "the 3d_fullres patch; for this dataset 3d_fullres is the one to train."
+                if c == "3d_lowres"
+                else ""
+            )
+            warnings.append(
+                f"{c} was not planned for {name}, so nothing was preprocessed for it "
+                f"(planned: {', '.join(sorted(planned))}).{why}"
+            )
     return {
         "dataset": name,
         "plans": plans_id,
@@ -490,10 +609,12 @@ def plan_and_preprocess(
         "preprocessed_configurations": done,
         "elapsed_sec": elapsed,
         "log": str(log_path),
+        "warnings": warnings,
         "_render": (
             "DISPLAY RULES:\nReport the plans identifier, elapsed time, and a table of the "
             "configurations (patch_size, batch_size, spacing, network). Mark which were "
-            "preprocessed.\nNEXT ACTION: ask which configuration and fold to train "
-            "(start_training), mentioning the time expectations from the training skill."
+            "preprocessed and show every entry of warnings.\nNEXT ACTION: ask which "
+            "configuration and fold to train (start_training), mentioning the time "
+            "expectations from the training skill."
         ),
     }
