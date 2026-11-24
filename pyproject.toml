@@ -30,7 +30,7 @@ requires-python = ">=3.12"
 dependencies = [
     # Capped below 2.0: mcp 2.x moved FastMCP out of `mcp.server.fastmcp`, which every
     # medmcp stack imports. Lift the cap across the ecosystem at once, not here alone.
-    "mcp>=1.19,<2",
+    "mcp>=1.19,<3",
     # nnU-Net v2 (Apache-2.0). Training, planning, preprocessing and inference all run
     # in child processes (tools/_run_*.py), never in the MCP server process: nnU-Net
     # prints to stdout, which is the JSON-RPC channel. Capped at the minor version
