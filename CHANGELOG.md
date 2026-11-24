@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - `predict` names the model's working resolution (`model_spacing_xyz_mm`,
   `low_resolution`) and returns `caveats`: a low-resolution model (spacing of 3 mm or
   more in every axis, or `3d_lowres`), and an input whose field of view is below half of

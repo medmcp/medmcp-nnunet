@@ -10,6 +10,7 @@ from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
 
+from medmcp_nnunet.effects import tool_effect
 from medmcp_nnunet.tools.dataset import create_dataset, plan_and_preprocess
 from medmcp_nnunet.tools.handoff import export_training_package
 from medmcp_nnunet.tools.inference import predict
@@ -23,20 +24,26 @@ from medmcp_nnunet.tools.training import (
 
 mcp = FastMCP("medmcp-nnunet")
 
+# Effects: writes_new tools write into <nnunet_dir> (nnU-Net's raw / preprocessed /
+# results / jobs / exports) or to the output path the caller names. The two destructive
+# ones replace a whole folder there with overwrite=True, which may hold data the user
+# put there: create_dataset deletes raw/DatasetXXX_Name, install_model a model folder
+# under results/.
+
 # Inference on existing models.
-mcp.add_tool(list_models)
-mcp.add_tool(predict)
-mcp.add_tool(install_model)
-mcp.add_tool(export_model)
+mcp.add_tool(list_models, **tool_effect("read_only"))
+mcp.add_tool(predict, **tool_effect("writes_new"))
+mcp.add_tool(install_model, **tool_effect("destructive"))
+mcp.add_tool(export_model, **tool_effect("writes_new"))
 # Training new models.
-mcp.add_tool(create_dataset)
-mcp.add_tool(plan_and_preprocess)
-mcp.add_tool(start_training)
-mcp.add_tool(training_status)
-mcp.add_tool(stop_training)
-mcp.add_tool(resume_training)
+mcp.add_tool(create_dataset, **tool_effect("destructive"))
+mcp.add_tool(plan_and_preprocess, **tool_effect("writes_new"))
+mcp.add_tool(start_training, **tool_effect("writes_new"))
+mcp.add_tool(training_status, **tool_effect("read_only"))
+mcp.add_tool(stop_training, **tool_effect("writes_new"))
+mcp.add_tool(resume_training, **tool_effect("writes_new"))
 # Training on another computer.
-mcp.add_tool(export_training_package)
+mcp.add_tool(export_training_package, **tool_effect("writes_new"))
 
 
 def server_config() -> dict[str, object]:
