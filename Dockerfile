@@ -23,6 +23,15 @@ FROM ${BASE_IMAGE} AS runtime
 # augmentation workers' batches.
 LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills", "job": {"command": ["medmcp-nnunet-job", "call"], "tools": ["start_training", "resume_training"], "shm_size": "16g", "watch_sec": 15}}'
 
+# What this image is: the stack version (pyproject's, passed in by the image workflow)
+# and the commit it was built from, as the standard OCI labels. A local build without
+# the build args says so instead of claiming a version.
+ARG STACK_VERSION=0.0.0+local
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.version="${STACK_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.source="https://github.com/medmcp/medmcp-nnunet"
+
 # libgomp1 is needed by the torch / scikit-image OpenMP paths.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \

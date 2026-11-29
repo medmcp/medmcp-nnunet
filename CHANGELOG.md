@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, a tag published only `:X.Y.Z` and `:X.Y`, unchecked and unsigned, and the server reported the mcp library's version.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - `predict` names the model's working resolution (`model_spacing_xyz_mm`,
   `low_resolution`) and returns `caveats`: a low-resolution model (spacing of 3 mm or

@@ -10,6 +10,7 @@ from importlib.resources import files as _pkg_files
 
 from mcp.server.fastmcp import FastMCP
 
+from medmcp_nnunet import __version__
 from medmcp_nnunet.effects import tool_effect
 from medmcp_nnunet.tools.dataset import create_dataset, plan_and_preprocess
 from medmcp_nnunet.tools.handoff import export_training_package
@@ -23,6 +24,10 @@ from medmcp_nnunet.tools.training import (
 )
 
 mcp = FastMCP("medmcp-nnunet")
+
+# Report this stack's own version in the MCP handshake (serverInfo.version). FastMCP
+# takes no version argument and otherwise reports the mcp library's version.
+mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 # Effects: writes_new tools write into <nnunet_dir> (nnU-Net's raw / preprocessed /
 # results / jobs / exports) or to the output path the caller names. The two destructive
