@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - `predict` takes a folder (`input_dir` + `pattern`, one glob per channel) or a CSV/TSV (`cases_table` + `path_column`, or `case_column` + `path_template`, and `filter`), skips cases whose output exists (`skip_existing`) and reports `batch` counts with a reason per failed case; one bad case no longer stops the rest. Before, it took only an explicit file list per case and stopped at the first bad case.
