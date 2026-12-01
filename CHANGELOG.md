@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `predict` takes a folder (`input_dir` + `pattern`, one glob per channel) or a CSV/TSV (`cases_table` + `path_column`, or `case_column` + `path_template`, and `filter`), skips cases whose output exists (`skip_existing`) and reports `batch` counts with a reason per failed case; one bad case no longer stops the rest. Before, it took only an explicit file list per case and stopped at the first bad case.
+- `start_prediction`: the same batch as a background job (core job or detached process), for more than 20 cases; `job_status` / `stop_job` follow and stop it, and a repeated call continues after the last written case. Before, a large batch ran inside one tool call and could hit the 2 h timeout.
+- `job_status` and `stop_job` for any background job (prediction, preprocessing, training).
+
 - Releases: pushing `vX.Y.Z` checks the tag against `pyproject.toml` and CHANGELOG, publishes `:X.Y.Z`, `:X.Y` and `:latest` (signed, with a GitHub Release); the image and the MCP handshake report the stack's version. Before, a tag published only `:X.Y.Z` and `:X.Y`, unchecked and unsigned, and the server reported the mcp library's version.
 - Every tool declares its effect (read-only, writes new files, destructive) for MedMCP's approval card.
 - `predict` names the model's working resolution (`model_spacing_xyz_mm`,
@@ -35,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no weights at all lists what is missing.
 
 ### Changed
+
+- `plan_and_preprocess` runs as a background job and returns a `job_id`; the plans come with `job_status`. Before, it ran inside the tool call and timed out on large datasets.
+- `plan_and_preprocess` defaults to `["3d_fullres"]` for 3D data (`["2d"]` for 2D) and to one worker process per CPU, capped by the memory the largest image needs. Before, it preprocessed `2d` and `3d_fullres` with nnU-Net's 4 workers for 3D.
+- `predict` refuses more than 20 cases to predict and points to `start_prediction`.
 
 - `create_dataset` refuses, with what to change: a spacing mismatch between image and
   label (nnU-Net's integrity check fails on it later; origin/direction differences stay

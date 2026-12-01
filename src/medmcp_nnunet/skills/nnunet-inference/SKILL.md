@@ -5,7 +5,9 @@ description: >
   model", "I downloaded a model from Zenodo", "load this model zip/folder", "apply
   the model we trained". Covers loading a model from elsewhere (install_model),
   finding it (list_models), telling the user what inputs it expects, matching input
-  channels, running predict, and sharing models (export_model).
+  channels, running predict on a few images or a whole folder / table of cases
+  (start_prediction for large batches, followed with job_status), and sharing
+  models (export_model).
 license: Apache-2.0
 compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnunet).
 ---
@@ -76,7 +78,31 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    only some of the modalities, stop and say so: nnU-Net cannot run with a missing
    channel and silently substituting another contrast gives garbage. Files do not
    need nnU-Net's `_0000` naming; the tool handles it.
-3. **Run `predict`.** Pass `model_dir` (from list_models) or `dataset` +
+   **Many cases: never write a script to build the list.** Name the batch instead:
+   - a folder: `input_dir` + `pattern` (relative glob; one per channel, in the
+     model's order): `"*.nii.gz"`, `"*/image.nii.gz"` (one folder per case; the
+     folder becomes the case id), `["*_0000.nii.gz", "*_0001.nii.gz"]`. Without
+     a pattern every image in the folder is a case (nnU-Net's `_0000` naming is
+     grouped by case).
+   - a table (CSV/TSV): `cases_table` + `path_column` (one column per channel),
+     or `case_column` + `path_template` (`"/data/{case}/image.nii.gz"`), and
+     `filter` to pick rows (`"split=test"`). Relative paths are relative to the
+     table.
+   Cases whose output already exists are skipped (`skip_existing=True`), so
+   re-running continues an unfinished batch. A case that cannot run (missing
+   file or channel, unreadable image, NaN) is listed in `batch.failed_cases`
+   with its reason; the others still run.
+3. **Run `predict` (up to 20 cases) or `start_prediction` (more).** `predict`
+   runs inside the call and refuses more than 20 cases to predict, saying so;
+   then call `start_prediction` with the same arguments. It counts the cases
+   (found / skipped / to predict / cannot run), starts a background job and
+   returns a `job_id`: tell the user the output folder, the counts, and that
+   `job_status(job_id)` shows progress (cases done, failed with reasons, ETA);
+   repeat its `note`. Do not poll in a loop unless asked to wait. `stop_job`
+   stops it; calling `start_prediction` again with the same arguments continues
+   with the cases not yet written. A prediction job is refused while a training
+   runs on the GPU (`allow_concurrent=True` overrides).
+   For either tool: Pass `model_dir` (from list_models) or `dataset` +
    `configuration` + `trainer` + `plans`. Default: all folds with
    `checkpoint_final.pth`, ensembled. For a model that is still training (or was
    stopped), pass `checkpoint="checkpoint_best.pth"` and say the result comes from
@@ -119,10 +145,11 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
   into one file per channel), a 2D image for a 3D model, channels of one case on
   different voxel grids, and images with NaN values. Relay the message; it says what
   to change.
-- **Several cases at once** go in one `predict` call. The model also stays loaded
-  for 10 minutes after a call (`model_reused` in the result), so a follow-up call
-  with the same model starts at once. Very large batches can hit the tool timeout
-  (2 h); split them.
+- **Several cases at once** go in one call (`images`, `input_dir` or
+  `cases_table`), never one call per case and never a script. The model also
+  stays loaded for 10 minutes after a `predict` call (`model_reused`), so a
+  follow-up call with the same model starts at once. More than 20 cases go to
+  `start_prediction`, which cannot hit the tool timeout.
 - **Speed**: `use_mirroring=False` is several times faster with a small quality
   cost; CPU inference is very slow for 3D models -- the result reports the device.
   Images too large for the GPU are split into chunks on the GPU
