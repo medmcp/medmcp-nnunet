@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -89,6 +90,14 @@ def make_model(
                 json.dumps({"foreground_mean": {"Dice": 0.8123}})
             )
     return mdir
+
+
+def plan_now(dirs: NnunetDirs, dataset: str = "4", **kwargs: Any) -> Any:
+    """What the plan_and_preprocess job does: validate the call, then run nnU-Net."""
+    from medmcp_nnunet.tools.dataset import prepare_plan, run_plan
+
+    job = prepare_plan(dataset, nnunet_dir=dirs.root, **kwargs)
+    return run_plan(job["dirs"], job["request"])
 
 
 def make_preprocessed(

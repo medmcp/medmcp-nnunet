@@ -48,6 +48,20 @@ Status = Literal[
 _SAFE = re.compile(r"[^A-Za-z0-9_.\-]+")
 
 
+#: Job kinds that use the GPU (a preprocessing job does not).
+GPU_KINDS = frozenset({"train", "predict"})
+
+
+def safe_id(raw: str) -> str:
+    """A job id usable as a folder name."""
+    return _SAFE.sub("_", raw)
+
+
+def kind_of(state: JsonDict) -> str:
+    """``train``, ``predict`` or ``preprocess`` (records from before kinds were train)."""
+    return str(state.get("kind") or "train")
+
+
 def job_id_for(dataset_name: str, configuration: str, fold: str, trainer: str, plans: str) -> str:
     """Deterministic job id for one model + fold, so a resume finds the same record."""
     raw = f"{dataset_name}__{configuration}__fold{fold}__{trainer}__{plans}"
@@ -117,14 +131,21 @@ def effective_status(state: JsonDict | None, now: float | None = None) -> Status
     return "interrupted"
 
 
-def active_jobs(dirs: NnunetDirs, now: float | None = None) -> list[JsonDict]:
-    """States of every job under ``dirs`` that is currently starting/running/validating."""
+def active_jobs(
+    dirs: NnunetDirs, now: float | None = None, kinds: frozenset[str] | None = None
+) -> list[JsonDict]:
+    """States of every job under ``dirs`` that is starting/running/validating.
+
+    ``kinds`` limits it to those kinds of job (see :func:`kind_of`).
+    """
     found: list[JsonDict] = []
     if not dirs.jobs.is_dir():
         return found
     for jdir in sorted(dirs.jobs.iterdir()):
         state = read_state(jdir)
-        if state is not None and effective_status(state, now) in ACTIVE:
+        if state is None or (kinds is not None and kind_of(state) not in kinds):
+            continue
+        if effective_status(state, now) in ACTIVE:
             found.append(state)
     return found
 

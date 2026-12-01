@@ -18,9 +18,9 @@ import SimpleITK as sitk  # noqa: N813
 from medmcp_nnunet.tools import training
 from medmcp_nnunet.tools._paths import NnunetDirs
 from medmcp_nnunet.tools._worker import WorkerError
-from medmcp_nnunet.tools.dataset import create_dataset, integrity_errors, plan_and_preprocess
+from medmcp_nnunet.tools.dataset import create_dataset, integrity_errors
 from medmcp_nnunet.tools.inference import check_inputs, modality_warnings, predict
-from tests.conftest import make_model, make_preprocessed
+from tests.conftest import make_model, make_preprocessed, plan_now
 
 LABELS = ["background", "anterior", "posterior"]
 _RUNNER = "medmcp_nnunet.tools._worker.predict_worker.call"
@@ -273,7 +273,7 @@ def test_plan_failure_quotes_nnunet_integrity_errors(dirs: NnunetDirs) -> None:
         patch("medmcp_nnunet.tools.dataset.run_runner", side_effect=failing),
         pytest.raises(RuntimeError, match=r"dataset check failed.*\n- Error: Spacing mismatch"),
     ):
-        plan_and_preprocess("4", nnunet_dir=dirs.root)
+        plan_now(dirs)
 
 
 def test_integrity_errors_reads_blocks(tmp_path: Path) -> None:
@@ -289,7 +289,7 @@ def test_plan_warns_about_a_configuration_nnunet_did_not_plan(dirs: NnunetDirs) 
     """Asking for 3d_lowres on small images says why nothing was preprocessed."""
     make_preprocessed(dirs, configurations=("2d", "3d_fullres"))
     with patch("medmcp_nnunet.tools.dataset.run_runner", return_value={}):
-        r = plan_and_preprocess("4", configurations=["3d_lowres"], nnunet_dir=dirs.root)
+        r = plan_now(dirs, configurations=["3d_lowres"])
     assert r["preprocessed_configurations"] == []
     assert "3d_lowres was not planned" in r["warnings"][0]
 

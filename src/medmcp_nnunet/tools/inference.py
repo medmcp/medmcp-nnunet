@@ -1,15 +1,32 @@
 """Segment images with a trained nnU-Net model."""
 
+import hashlib
+import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from medmcp_nnunet.tools import _jobs, _worker
-from medmcp_nnunet.tools._paths import check_input_file, image_stem, resolve_dirs
+from medmcp_nnunet.tools import _batch, _jobs, _worker, background
+from medmcp_nnunet.tools._paths import NnunetDirs, check_input_file, image_stem, resolve_dirs
 from medmcp_nnunet.tools.models import describe_model, require_trusted, resolve_model_dir
 
 Device = Literal["auto", "cuda", "mps", "cpu"]
 Checkpoint = Literal["checkpoint_final.pth", "checkpoint_best.pth", "checkpoint_latest.pth"]
+
+
+class BatchCounts(TypedDict):
+    """What happened to the cases of a prediction batch."""
+
+    found: int
+    skipped: int
+    to_predict: int
+    written: int
+    failed: int
+    source: str
+    output_dir: str
+    skipped_cases: list[dict[str, str]]
+    failed_cases: list[dict[str, str]]
 
 
 class PredictResult(TypedDict):
@@ -17,6 +34,7 @@ class PredictResult(TypedDict):
 
     outputs: list[str]
     inputs: list[list[str]]
+    batch: BatchCounts
     model_dir: str
     dataset: str
     configuration: str
@@ -71,48 +89,56 @@ def _input_fov_mm(path: str) -> list[float] | None:
     return [round(n * sp, 1) for n, sp in zip(head["size"], head["spacing"], strict=True)]
 
 
-def check_inputs(cases: list[list[str]], channels: list[str], model_dims: int | None) -> None:
-    """Refuse inputs nnU-Net would crash on or silently mis-segment, saying what to change.
+def case_problem(case: list[str], channels: list[str], model_dims: int | None) -> str | None:
+    """Why nnU-Net would crash on or silently mis-segment one case, or None.
 
     From the headers only: a 4D file where the model wants one 3D file per channel, a
     2D image for a 3D model, an RGB/vector image, and channels of one case on
     different voxel grids. Unreadable headers are left to nnU-Net.
+    """
+    heads = [_header(p) for p in case]
+    for ch, (path, head) in enumerate(zip(case, heads, strict=True)):
+        if head is None:
+            continue
+        name = Path(path).name
+        dims = len(head["size"])
+        if dims == 4:
+            return (
+                f"{name} is 4D with {head['size'][3]} volumes, but the model expects "
+                f"{len(channels)} 3D file(s), one per channel {channels}. Split the volumes "
+                "into separate files and pass the ones the model needs, in that order."
+            )
+        if dims == 2 and model_dims == 3:
+            return (
+                f"{name} is a 2D image, but this is a 3D model. Give it the 3D volume, or "
+                "use a model trained on 2D images."
+            )
+        if head["components"] != 1:
+            return (
+                f"{name} has {head['components']} components per voxel (RGB or vector "
+                "image); the model expects one grey value per voxel."
+            )
+        first = heads[0]
+        if ch and first is not None and head["size"] != first["size"]:
+            return (
+                f"channel {ch} ({channels[ch]!r}, {name}) has shape {head['size']} but "
+                f"channel 0 ({channels[0]!r}) has {first['size']}. All channels of a case "
+                "must share one voxel grid: register/resample them onto the first channel "
+                "first."
+            )
+    return None
+
+
+def check_inputs(cases: list[list[str]], channels: list[str], model_dims: int | None) -> None:
+    """Refuse inputs nnU-Net would crash on or silently mis-segment (see case_problem).
 
     Raises:
         ValueError: the first problem found.
     """
     for i, case in enumerate(cases):
-        heads = [_header(p) for p in case]
-        for ch, (path, head) in enumerate(zip(case, heads, strict=True)):
-            if head is None:
-                continue
-            name = Path(path).name
-            dims = len(head["size"])
-            if dims == 4:
-                raise ValueError(
-                    f"case {i}: {name} is 4D with {head['size'][3]} volumes, but the model "
-                    f"expects {len(channels)} 3D file(s), one per channel {channels}. Split "
-                    "the volumes into separate files and pass the ones the model needs, in "
-                    "that order."
-                )
-            if dims == 2 and model_dims == 3:
-                raise ValueError(
-                    f"case {i}: {name} is a 2D image, but this is a 3D model. Give it the 3D "
-                    "volume, or use a model trained on 2D images."
-                )
-            if head["components"] != 1:
-                raise ValueError(
-                    f"case {i}: {name} has {head['components']} components per voxel (RGB or "
-                    "vector image); the model expects one grey value per voxel."
-                )
-            first = heads[0]
-            if ch and first is not None and head["size"] != first["size"]:
-                raise ValueError(
-                    f"case {i}: channel {ch} ({channels[ch]!r}, {name}) has shape "
-                    f"{head['size']} but channel 0 ({channels[0]!r}) has {first['size']}. All "
-                    "channels of a case must share one voxel grid: register/resample them "
-                    "onto the first channel first."
-                )
+        problem = case_problem(case, channels, model_dims)
+        if problem:
+            raise ValueError(f"case {i}: {problem}")
 
 
 #: A CT in Hounsfield units has air at about -1000; MR and most other images have no
@@ -227,8 +253,248 @@ def channel_warnings(channels: list[str], cases: list[list[str]]) -> list[str]:
     return out
 
 
+#: More cases than this (after skipping existing outputs) do not run inside one tool
+#: call: at tens of seconds per 3D case they could reach the stack's tool timeout.
+#: start_prediction runs them as a background job.
+SYNC_MAX_CASES = 20
+
+
+@dataclass
+class _Batch:
+    """A resolved prediction request: the model, the cases, and what happens to each."""
+
+    dirs: NnunetDirs | None
+    mdir: Path
+    info: dict[str, Any]
+    channels: list[str]
+    folds: list[str]
+    out_dir: Path
+    ending: str
+    source: str
+    found: int
+    todo: list[_batch.Case]
+    outputs: list[str]  # per todo case, without the file ending
+    skipped: list[dict[str, str]]
+    failed: list[dict[str, str]]
+    spec: dict[str, Any]
+
+
+def _model(
+    model_dir: Path | None,
+    dataset: str | int | None,
+    configuration: str,
+    trainer: str,
+    plans: str,
+    folds: list[str | int] | None,
+    checkpoint: str,
+    nnunet_dir: Path | None,
+) -> tuple[NnunetDirs | None, Path, dict[str, Any], list[str]]:
+    """The model folder, its description and the folds to use (refusing what cannot run)."""
+    try:
+        dirs = resolve_dirs(nnunet_dir)
+    except RuntimeError:
+        if model_dir is None:
+            raise
+        dirs = None  # an explicit model folder needs no nnU-Net root
+    mdir = resolve_model_dir(dirs, model_dir, dataset, configuration, trainer, plans)
+    # Before anything reads a checkpoint: loading one runs the code it may contain.
+    require_trusted(mdir)
+    info = describe_model(mdir)
+    if info["configuration"] == "3d_cascade_fullres":
+        raise ValueError(
+            "Cascade models (3d_cascade_fullres) need the 3d_lowres predictions as an extra "
+            "input, which this tool does not chain yet; predict with 3d_fullres or 3d_lowres."
+        )
+    ckpt_folds = [f["fold"] for f in info["folds"] if checkpoint in f["checkpoints"]]
+    use_folds = [str(f) for f in folds] if folds else ckpt_folds
+    if not use_folds:
+        others = sorted({c for f in info["folds"] for c in f["checkpoints"]})
+        hint = (
+            f" It has {', '.join(others)}: pass checkpoint={others[0]!r} to predict with "
+            "that (say that it is not a final checkpoint)."
+            if others
+            else " It has no checkpoints at all."
+        )
+        raise FileNotFoundError(f"No fold in {mdir} has {checkpoint}.{hint}")
+    missing = [f for f in use_folds if f not in ckpt_folds]
+    if missing:
+        raise FileNotFoundError(f"Fold(s) {missing} have no {checkpoint} in {mdir}")
+    return dirs, mdir, info, use_folds
+
+
+def _resolve_batch(
+    *,
+    images: list[list[str] | str] | None,
+    input_dir: Path | None,
+    pattern: str | list[str] | None,
+    cases_table: Path | None,
+    path_column: str | list[str] | None,
+    case_column: str | None,
+    path_template: str | list[str] | None,
+    filter: str | dict[str, str] | None,
+    model_dir: Path | None,
+    dataset: str | int | None,
+    configuration: str,
+    trainer: str,
+    plans: str,
+    folds: list[str | int] | None,
+    checkpoint: str,
+    output_dir: Path | None,
+    skip_existing: bool,
+    nnunet_dir: Path | None,
+) -> _Batch:
+    """Find the model and the cases; sort the cases into to-do, skipped and failed.
+
+    A single case that cannot run raises; in a batch it is reported and the rest run.
+    """
+    modes = [m for m, v in (("images", images), ("input_dir", input_dir)) if v]
+    if cases_table is not None:
+        modes.append("cases_table")
+    if len(modes) != 1:
+        raise ValueError(
+            "Name the cases one way: images (a list of files per case), input_dir (with an "
+            "optional pattern), or cases_table (with path_column, or case_column and "
+            f"path_template){'; got ' + ', '.join(modes) if modes else ''}."
+        )
+    if input_dir is None and pattern is not None:
+        raise ValueError("pattern goes with input_dir.")
+    if cases_table is None and (path_column or case_column or path_template or filter):
+        raise ValueError("path_column, case_column, path_template and filter go with cases_table.")
+    dirs, mdir, info, use_folds = _model(
+        model_dir, dataset, configuration, trainer, plans, folds, checkpoint, nnunet_dir
+    )
+    channels: list[str] = list(info["channel_names"])
+    dataset_name = str(info["dataset"])
+    ending = str(info.get("file_ending") or ".nii.gz")
+    patch: object = info["expected_input"].get("patch_size")
+    model_dims = len(cast("list[object]", patch)) if isinstance(patch, list) else None
+
+    if output_dir is not None:
+        out_dir = Path(output_dir).expanduser().resolve()
+    elif images:
+        first = images[0]
+        out_dir = Path(first if isinstance(first, str) else first[0]).resolve().parent
+    elif dirs is not None:
+        out_dir = dirs.root / "predictions" / dataset_name
+    else:
+        out_dir = mdir.parent.parent.parent / "predictions" / dataset_name
+
+    found = _batch.Found()
+    if images:
+        found.source = f"{len(images)} case(s) given as images"
+        for i, case in enumerate(images):
+            chans = [case] if isinstance(case, str) else list(case)
+            resolved = [str(Path(c).expanduser().resolve()) for c in chans]
+            cid = image_stem(Path(resolved[0])) if resolved else f"case{i}"
+            if len(chans) != len(channels):
+                found.problems.append(
+                    {
+                        "case": cid,
+                        "reason": f"case {i} has {len(chans)} file(s) but the model expects "
+                        f"{len(channels)} channel(s): {channels}",
+                    }
+                )
+                continue
+            found.cases.append(_batch.Case(cid, resolved))
+    elif input_dir is not None:
+        found = _batch.from_folder(input_dir, pattern, channels, exclude=out_dir)
+    else:
+        assert cases_table is not None
+        found = _batch.from_table(
+            cases_table, channels, path_column, case_column, path_template, filter
+        )
+    total = len(found.cases) + len(found.problems)
+    if total == 0:
+        raise ValueError("no images given")
+    single = total == 1
+
+    def refuse_or_record(case_id: str, reason: str, exc: type[Exception] = ValueError) -> None:
+        if single:
+            raise exc(reason)
+        failed.append({"case": case_id, "reason": reason})
+
+    failed: list[dict[str, str]] = []
+    for problem in found.problems:
+        refuse_or_record(problem["case"], problem["reason"])
+    todo: list[_batch.Case] = []
+    outputs: list[str] = []
+    skipped: list[dict[str, str]] = []
+    seen: dict[str, str] = {}
+    for case in found.cases:
+        try:
+            for f in case.files:
+                check_input_file(f)
+        except (FileNotFoundError, ValueError) as exc:
+            refuse_or_record(case.case_id, str(exc), type(exc))
+            continue
+        problem = case_problem(case.files, channels, model_dims)
+        if problem:
+            refuse_or_record(case.case_id, problem)
+            continue
+        out = str(out_dir / f"{case.case_id}_{dataset_name}_seg")
+        if out in seen:
+            raise ValueError(
+                f"Cases {seen[out]!r} and {case.files[0]!r} would both be written to "
+                f"{Path(out).name}{ending}; give them distinct file names."
+            )
+        seen[out] = case.files[0]
+        if skip_existing and Path(out + ending).is_file():
+            skipped.append({"case": case.case_id, "output": out + ending})
+            continue
+        todo.append(case)
+        outputs.append(out)
+    spec: dict[str, Any] = {
+        "model_dir": str(mdir),
+        "folds": use_folds,
+        "checkpoint": checkpoint,
+        "output_dir": str(out_dir),
+        "images": [[c] if isinstance(c, str) else list(c) for c in images] if images else None,
+        "input_dir": str(Path(input_dir).expanduser().resolve()) if input_dir else None,
+        "pattern": pattern,
+        "cases_table": str(Path(cases_table).expanduser().resolve()) if cases_table else None,
+        "path_column": path_column,
+        "case_column": case_column,
+        "path_template": path_template,
+        "filter": filter,
+    }
+    return _Batch(
+        dirs=dirs,
+        mdir=mdir,
+        info=info,
+        channels=channels,
+        folds=use_folds,
+        out_dir=out_dir,
+        ending=ending,
+        source=found.source,
+        found=total,
+        todo=todo,
+        outputs=outputs,
+        skipped=skipped,
+        failed=failed,
+        spec=spec,
+    )
+
+
+def _counts(batch: _Batch, written: int, failed: list[dict[str, str]]) -> BatchCounts:
+    return {
+        "found": batch.found,
+        "skipped": len(batch.skipped),
+        "to_predict": len(batch.todo),
+        "written": written,
+        "failed": len(failed),
+        "source": batch.source,
+        "output_dir": str(batch.out_dir),
+        "skipped_cases": batch.skipped[:_LIST_MAX],
+        "failed_cases": failed[:_LIST_MAX],
+    }
+
+
+#: Lists of skipped/failed cases in a result are cut to this length (the counts are not).
+_LIST_MAX = 50
+
+
 def predict(
-    images: list[list[str] | str],
+    images: list[list[str] | str] | None = None,
     model_dir: Path | None = None,
     dataset: str | int | None = None,
     configuration: str = "3d_fullres",
@@ -241,21 +507,46 @@ def predict(
     use_mirroring: bool = True,
     tile_step_size: float = 0.5,
     save_probabilities: bool = False,
+    input_dir: Path | None = None,
+    pattern: str | list[str] | None = None,
+    cases_table: Path | None = None,
+    path_column: str | list[str] | None = None,
+    case_column: str | None = None,
+    path_template: str | list[str] | None = None,
+    filter: str | dict[str, str] | None = None,
+    skip_existing: bool = True,
     nnunet_dir: Path | None = None,
 ) -> PredictResult:
-    """Segment one or more cases with a trained nnU-Net model.
+    """Segment one or more cases with a trained nnU-Net model, within this call.
 
     Use this to run an existing model -- trained here, or loaded with install_model
-    -- on new images. Each case is the list of its input channel files in the order
-    the model was trained with (its ``channel_names``; list_models shows them): the
-    model cannot tell image types apart, so a wrong order or a wrong sequence gives
-    a wrong segmentation without any error. Only the number of files per case is
-    checked; the result repeats which file was used as which channel
-    (``channel_assignment``) and warns when file names contradict it. No renaming to
-    nnU-Net's ``_0000`` convention is needed. The segmentation is written as
-    ``<output_dir>/<first-channel stem>_<Dataset>_seg<ending>`` with the model's file
-    format, in the input's geometry. With several folds the softmax outputs are
-    averaged (ensemble).
+    -- on new images. Name the cases one of three ways (never write a script to
+    build a file list):
+
+    - ``images``: one entry per case, the list of its channel files;
+    - ``input_dir`` (+ optional ``pattern``, a glob relative to it, one per channel
+      for multi-channel models): ``"*.nii.gz"``, ``"*/image.nii.gz"`` (one folder
+      per case), ``"*_0000.nii.gz"``. What the wildcards match is the case id.
+      Without a pattern every image file in the folder is a case, and nnU-Net's
+      ``<case>_0000``/``_0001`` naming is grouped by case;
+    - ``cases_table`` (CSV/TSV) with ``path_column`` (one column per channel), or
+      ``case_column`` + ``path_template`` (``"/data/{case}/image.nii.gz"``; any
+      ``{column}`` works), and an optional ``filter`` (``"split=test"``).
+
+    Channels go in the order the model was trained with (its ``channel_names``;
+    list_models shows them): the model cannot tell image types apart, so a wrong
+    order gives a wrong segmentation without any error. The result repeats which
+    file was used as which channel (``channel_assignment``) and warns when file
+    names contradict it. The segmentation is written as
+    ``<output_dir>/<case>_<Dataset>_seg<ending>`` (case = first-channel file stem,
+    or the case id from the pattern/table) in the input's geometry. With several
+    folds the softmax outputs are averaged (ensemble).
+
+    Cases whose output already exists are skipped (``skip_existing``). A case that
+    cannot run (missing file, wrong channel count, NaN values) is listed with its
+    reason and the others still run; a single such case raises instead. More than
+    20 cases to predict are refused here: run them with start_prediction (same
+    arguments), which works through them in a background job.
 
     The model stays loaded in a background worker for 10 minutes after a call, so
     further calls with the same model skip loading it (``model_reused``). Images too
@@ -277,108 +568,114 @@ def predict(
             ``checkpoint_best.pth`` / ``checkpoint_latest.pth`` work for unfinished
             trainings).
         output_dir: Where to write the segmentations. Default: next to the first
-            case's first image.
+            image for ``images``, else ``<nnunet_dir>/predictions/<Dataset>``.
         device: ``"auto"`` (cuda > mps > cpu), or force ``"cuda"`` / ``"mps"`` / ``"cpu"``.
         use_mirroring: Test-time mirroring (nnU-Net default; ~2-8x slower, slightly
             better). Turn off for speed.
         tile_step_size: Sliding-window overlap step (0.5 default; larger is faster).
         save_probabilities: Also write softmax probabilities (``.npz``).
+        input_dir: A folder of cases (instead of ``images``).
+        pattern: Glob(s) relative to ``input_dir``, one per channel in the model's order.
+        cases_table: A CSV/TSV listing the cases (instead of ``images``). Relative
+            paths in it are relative to the table's folder.
+        path_column: Column(s) with each case's image path, one per channel.
+        case_column: Column with the case id (names the output; ``{case}`` in
+            ``path_template``).
+        path_template: Path(s) built from a row, one per channel, e.g.
+            ``"/data/{case}/image.nii.gz"``.
+        filter: Keep only matching rows: ``"split=test"``, ``"split=test,site!=B"``
+            or ``{"split": "test"}``.
+        skip_existing: Skip cases whose segmentation is already in ``output_dir``
+            (default). False predicts them again and overwrites.
         nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
 
     Returns:
-        ``PredictResult`` with the output paths, the model used and timings, the
-        model's working resolution (``model_spacing_xyz_mm``, ``low_resolution``) and
-        ``caveats``: a low-resolution model, or an input whose field of view is much
-        smaller than the model's training images.
+        ``PredictResult`` with the output paths, ``batch`` (found, skipped,
+        to_predict, written, failed with a reason per case), the model used and
+        timings, the model's working resolution (``model_spacing_xyz_mm``,
+        ``low_resolution``) and ``caveats``.
 
     Raises:
         FileNotFoundError: an input or the model is missing.
-        ValueError: wrong number of channels for the model.
+        ValueError: wrong number of channels for the model, or more than 20 cases to
+            predict (use start_prediction).
     """
-    try:
-        dirs = resolve_dirs(nnunet_dir)
-    except RuntimeError:
-        if model_dir is None:
-            raise
-        dirs = None  # an explicit model folder needs no nnU-Net root
-    mdir = resolve_model_dir(dirs, model_dir, dataset, configuration, trainer, plans)
-    # Before anything reads a checkpoint: loading one runs the code it may contain.
-    require_trusted(mdir)
-    info = describe_model(mdir)
-    if info["configuration"] == "3d_cascade_fullres":
+    batch = _resolve_batch(
+        images=images,
+        input_dir=input_dir,
+        pattern=pattern,
+        cases_table=cases_table,
+        path_column=path_column,
+        case_column=case_column,
+        path_template=path_template,
+        filter=filter,
+        model_dir=model_dir,
+        dataset=dataset,
+        configuration=configuration,
+        trainer=trainer,
+        plans=plans,
+        folds=folds,
+        checkpoint=checkpoint,
+        output_dir=output_dir,
+        skip_existing=skip_existing,
+        nnunet_dir=nnunet_dir,
+    )
+    if len(batch.todo) > SYNC_MAX_CASES:
         raise ValueError(
-            "Cascade models (3d_cascade_fullres) need the 3d_lowres predictions as an extra "
-            "input, which this tool does not chain yet; predict with 3d_fullres or 3d_lowres."
+            f"{len(batch.todo)} cases to predict ({batch.found} found in {batch.source}, "
+            f"{len(batch.skipped)} already done, {len(batch.failed)} cannot run): more than "
+            f"{SYNC_MAX_CASES} do not fit in one tool call. Call start_prediction with the "
+            "same arguments: it predicts them in a background job, writing to "
+            f"{batch.out_dir}, and job_status(job_id) reports progress."
         )
-    channels: list[str] = list(info["channel_names"])
-    cases: list[list[str]] = []
-    for i, case in enumerate(images):
-        chans = [case] if isinstance(case, str) else list(case)
-        if len(chans) != len(channels):
-            raise ValueError(
-                f"case {i} has {len(chans)} file(s) but the model expects {len(channels)} "
-                f"channel(s): {channels}"
+    info = batch.info
+    channels = batch.channels
+    cases = [c.files for c in batch.todo]
+    dirs = batch.dirs
+    result: dict[str, Any] = {}
+    failed = list(batch.failed)
+    written: list[str] = []
+    ran: list[list[str]] = []
+    if cases:
+        batch.out_dir.mkdir(parents=True, exist_ok=True)
+        # While a training or prediction job runs, let the worker exit after this call
+        # so it does not keep GPU memory the job needs.
+        gpu_job = dirs is not None and bool(_jobs.active_jobs(dirs, kinds=_jobs.GPU_KINDS))
+        try:
+            result = _worker.predict_worker.call(
+                {
+                    "model_dir": str(batch.mdir),
+                    "folds": batch.folds,
+                    "checkpoint": checkpoint,
+                    "cases": cases,
+                    "outputs": batch.outputs,
+                    "device": device,
+                    "use_mirroring": use_mirroring,
+                    "tile_step_size": tile_step_size,
+                    "save_probabilities": save_probabilities,
+                    "continue_on_error": len(cases) > 1 or batch.found > 1,
+                },
+                env=dirs.env() if dirs is not None else None,
+                one_shot=gpu_job,
             )
-        resolved = [str(Path(c).resolve()) for c in chans]
-        for p in resolved:
-            check_input_file(p)
-        cases.append(resolved)
-    if not cases:
-        raise ValueError("no images given")
-    patch: object = info["expected_input"].get("patch_size")
-    model_dims = len(cast("list[object]", patch)) if isinstance(patch, list) else None
-    check_inputs(cases, channels, model_dims)
-
-    ckpt_folds = [f["fold"] for f in info["folds"] if checkpoint in f["checkpoints"]]
-    use_folds = [str(f) for f in folds] if folds else ckpt_folds
-    if not use_folds:
-        others = sorted({c for f in info["folds"] for c in f["checkpoints"]})
-        hint = (
-            f" It has {', '.join(others)}: pass checkpoint={others[0]!r} to predict with "
-            "that (say that it is not a final checkpoint)."
-            if others
-            else " It has no checkpoints at all."
-        )
-        raise FileNotFoundError(f"No fold in {mdir} has {checkpoint}.{hint}")
-    missing = [f for f in use_folds if f not in ckpt_folds]
-    if missing:
-        raise FileNotFoundError(f"Fold(s) {missing} have no {checkpoint} in {mdir}")
-
-    out_dir = Path(output_dir) if output_dir is not None else Path(cases[0][0]).parent
-    out_dir.mkdir(parents=True, exist_ok=True)
-    outputs = [str(out_dir / f"{image_stem(Path(c[0]))}_{info['dataset']}_seg") for c in cases]
-    if len(set(outputs)) != len(outputs):
-        raise ValueError("Two cases share a first-channel file name; give them distinct names.")
-
-    # While a training job runs, let the worker exit after this call so it does not
-    # keep GPU memory the training needs.
-    training_active = dirs is not None and bool(_jobs.active_jobs(dirs))
-    try:
-        result = _worker.predict_worker.call(
-            {
-                "model_dir": str(mdir),
-                "folds": use_folds,
-                "checkpoint": checkpoint,
-                "cases": cases,
-                "outputs": outputs,
-                "device": device,
-                "use_mirroring": use_mirroring,
-                "tile_step_size": tile_step_size,
-                "save_probabilities": save_probabilities,
-            },
-            env=dirs.env() if dirs is not None else None,
-            one_shot=training_active,
-        )
-    except _worker.WorkerError as exc:
-        # The runner's own refusals (ValueError) reach the user without the traceback.
-        first = str(exc).split("\n--- output tail ---", 1)[0]
-        if first.startswith("ValueError: "):
-            raise ValueError(first[len("ValueError: ") :]) from None
-        raise
-    written: list[str] = list(result.get("outputs", []))
-    if len(written) != len(cases):
-        raise RuntimeError(f"nnU-Net wrote {len(written)} of {len(cases)} segmentations")
-    resolved_device = str(result.get("device", device))
+        except _worker.WorkerError as exc:
+            # The runner's own refusals (ValueError) reach the user without the traceback.
+            first = str(exc).split("\n--- output tail ---", 1)[0]
+            if first.startswith("ValueError: "):
+                raise ValueError(first[len("ValueError: ") :]) from None
+            raise
+        written = list(result.get("outputs", []))
+        bad = {int(f["index"]): str(f["error"]) for f in result.get("failed", [])}
+        for i, case in enumerate(batch.todo):
+            if i in bad:
+                failed.append({"case": case.case_id, "reason": bad[i]})
+            else:
+                ran.append(case.files)
+        if len(written) != len(cases) - len(bad):
+            raise RuntimeError(
+                f"nnU-Net wrote {len(written)} of {len(cases) - len(bad)} segmentations"
+            )
+    resolved_device = str(result.get("device", device)) if cases else "not run"
     accumulation = [str(a) for a in result.get("accumulation", [])]
     cpu_note = (
         "\nInference ran on CPU, which is much slower than on a GPU; say so."
@@ -390,7 +687,7 @@ def predict(
             "\nSome images did not fit on the GPU even in chunks and were accumulated on "
             "the CPU (slow); say so."
         )
-    warnings = channel_warnings(channels, cases)
+    warnings = channel_warnings(channels, ran)
     warnings += modality_warnings(
         list(info["expected_input"].get("channels", [])), list(result.get("intensity", []))
     )
@@ -403,7 +700,7 @@ def predict(
     expected: dict[str, Any] = dict(info["expected_input"])
     spacing = expected.get("spacing_xyz_mm")
     low_res = bool(expected.get("low_resolution"))
-    caveats = fov_caveats(cases, expected.get("training_median_fov_xyz_mm"))
+    caveats = fov_caveats(ran, expected.get("training_median_fov_xyz_mm"))
     if low_res:
         caveats.insert(0, resolution_caveat(str(info["dataset"]), spacing))
     caveat_rule = (
@@ -411,20 +708,28 @@ def predict(
         if caveats
         else ""
     )
-    assignment = [{name: path for name, path in zip(channels, case, strict=True)} for case in cases]
+    assignment = [{name: path for name, path in zip(channels, case, strict=True)} for case in ran]
     warn_rule = (
         "\nShow every entry of warnings and ask the user to confirm the inputs before "
         "relying on the result."
         if warnings
         else ""
     )
+    counts = _counts(batch, len(written), failed)
+    batch_rule = (
+        "\nReport batch: found, skipped (output already there; skip_existing=False redoes "
+        "them), to_predict, written and failed, with the reason of every failed case."
+        if batch.found > 1 or batch.skipped or failed
+        else ""
+    )
     return {
         "outputs": written,
-        "inputs": cases,
-        "model_dir": str(mdir),
+        "inputs": ran,
+        "batch": counts,
+        "model_dir": str(batch.mdir),
         "dataset": str(info["dataset"]),
         "configuration": str(info["configuration"]),
-        "folds": use_folds,
+        "folds": batch.folds,
         "checkpoint": checkpoint,
         "channel_names": channels,
         "labels": dict(info["labels"]),
@@ -441,13 +746,292 @@ def predict(
         "warnings": warnings,
         "caveats": caveats,
         "_render": (
-            "DISPLAY RULES:\nReport each output path, the model (dataset, configuration, "
-            "folds, checkpoint) with its working resolution (model_spacing_xyz_mm; say "
-            "'low-resolution' if low_resolution), the device and predict_sec. Show the label "
-            f"legend (labels: name -> value).{cpu_note}{caveat_rule}\n"
-            "State which image was used as which input channel (channel_assignment), so "
-            f"the user can see a mix-up.{warn_rule}\n"
-            "NEXT ACTION: offer to open the segmentation over the input in the viewer. The "
+            "DISPLAY RULES:\nReport the output folder and each output path (for more than 5, "
+            "the folder and the count), the model (dataset, configuration, folds, checkpoint) "
+            "with its working resolution (model_spacing_xyz_mm; say 'low-resolution' if "
+            "low_resolution), the device and predict_sec. Show the label legend (labels: "
+            f"name -> value).{batch_rule}{cpu_note}{caveat_rule}\n"
+            "State which image was used as which input channel (channel_assignment; for many "
+            f"cases, the first one and the rule), so the user can see a mix-up.{warn_rule}\n"
+            "NEXT ACTION: offer to open a segmentation over its input in the viewer. The "
             "tool already verified the files exist; do not recheck."
         ),
     }
+
+
+# ── background prediction ────────────────────────────────────────────────────────
+
+
+class StartPredictionResult(TypedDict):
+    """Result of start_prediction."""
+
+    job_id: str | None
+    status: str
+    dataset: str
+    model_dir: str
+    output_dir: str
+    batch: BatchCounts
+    log: str | None
+    error: str | None
+    note: str
+    _render: str
+    medmcp_job: NotRequired[dict[str, Any]]
+
+
+def _job_id(dataset: str, spec: dict[str, Any]) -> str:
+    """Deterministic: the same call (tool or job container) gives the same job."""
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()
+    return _jobs.safe_id(f"predict__{dataset}__{digest[:10]}")
+
+
+def prepare_start_prediction(
+    images: list[list[str] | str] | None = None,
+    model_dir: Path | None = None,
+    dataset: str | int | None = None,
+    configuration: str = "3d_fullres",
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetPlans",
+    folds: list[str | int] | None = None,
+    checkpoint: Checkpoint = "checkpoint_final.pth",
+    output_dir: Path | None = None,
+    device: Device = "auto",
+    use_mirroring: bool = True,
+    tile_step_size: float = 0.5,
+    save_probabilities: bool = False,
+    input_dir: Path | None = None,
+    pattern: str | list[str] | None = None,
+    cases_table: Path | None = None,
+    path_column: str | list[str] | None = None,
+    case_column: str | None = None,
+    path_template: str | list[str] | None = None,
+    filter: str | dict[str, str] | None = None,
+    skip_existing: bool = True,
+    allow_concurrent: bool = False,
+    nnunet_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate a ``start_prediction`` call; return the job to run.
+
+    Shared by the tool and by ``medmcp-nnunet-job call start_prediction``, which
+    runs the approved call in the core's job container: same checks, same job id.
+    ``allow_concurrent`` is one of the call's arguments and not used here.
+
+    Returns:
+        ``kind``, ``job_id``, ``dirs``, ``request`` (for the job's runner),
+        ``state`` (extra keys for state.json) and ``batch`` (the counts).
+
+    Raises:
+        As ``start_prediction``.
+    """
+    del allow_concurrent
+    batch = _resolve_batch(
+        images=images,
+        input_dir=input_dir,
+        pattern=pattern,
+        cases_table=cases_table,
+        path_column=path_column,
+        case_column=case_column,
+        path_template=path_template,
+        filter=filter,
+        model_dir=model_dir,
+        dataset=dataset,
+        configuration=configuration,
+        trainer=trainer,
+        plans=plans,
+        folds=folds,
+        checkpoint=checkpoint,
+        output_dir=output_dir,
+        skip_existing=skip_existing,
+        nnunet_dir=nnunet_dir,
+    )
+    if batch.dirs is None:
+        raise RuntimeError(
+            "A background prediction keeps its state under the nnU-Net folder: pass "
+            "nnunet_dir, or set the workspace."
+        )
+    dataset_name = str(batch.info["dataset"])
+    request: dict[str, Any] = {
+        "model_dir": str(batch.mdir),
+        "folds": batch.folds,
+        "checkpoint": checkpoint,
+        "device": device,
+        "use_mirroring": use_mirroring,
+        "tile_step_size": tile_step_size,
+        "save_probabilities": save_probabilities,
+        "skip_existing": skip_existing,
+        "file_ending": batch.ending,
+        "cases": [
+            {"case_id": c.case_id, "files": c.files, "output": o}
+            for c, o in zip(batch.todo, batch.outputs, strict=True)
+        ],
+    }
+    counts = _counts(batch, 0, batch.failed)
+    return {
+        "kind": "predict",
+        "job_id": _job_id(dataset_name, batch.spec),
+        "dirs": batch.dirs,
+        "request": request,
+        "batch": counts,
+        "dataset": dataset_name,
+        "state": {
+            "dataset": dataset_name,
+            "model_dir": str(batch.mdir),
+            "output_dir": str(batch.out_dir),
+            "source": batch.source,
+            "found": batch.found,
+            "skipped_before_start": len(batch.skipped),
+            # Cases refused before nnU-Net ran (missing file or channel, bad header).
+            "precheck_failed": batch.failed,
+        },
+    }
+
+
+def start_prediction(
+    images: list[list[str] | str] | None = None,
+    model_dir: Path | None = None,
+    dataset: str | int | None = None,
+    configuration: str = "3d_fullres",
+    trainer: str = "nnUNetTrainer",
+    plans: str = "nnUNetPlans",
+    folds: list[str | int] | None = None,
+    checkpoint: Checkpoint = "checkpoint_final.pth",
+    output_dir: Path | None = None,
+    device: Device = "auto",
+    use_mirroring: bool = True,
+    tile_step_size: float = 0.5,
+    save_probabilities: bool = False,
+    input_dir: Path | None = None,
+    pattern: str | list[str] | None = None,
+    cases_table: Path | None = None,
+    path_column: str | list[str] | None = None,
+    case_column: str | None = None,
+    path_template: str | list[str] | None = None,
+    filter: str | dict[str, str] | None = None,
+    skip_existing: bool = True,
+    allow_concurrent: bool = False,
+    nnunet_dir: Path | None = None,
+) -> StartPredictionResult:
+    """Segment a large batch of cases in a background job and return at once.
+
+    Takes the same arguments as predict (``images``, or ``input_dir`` + ``pattern``,
+    or ``cases_table`` + ``path_column`` / ``case_column`` + ``path_template`` +
+    ``filter``); use it for more than 20 cases, or whenever the batch could take
+    longer than a few minutes. The cases are checked and counted now (found,
+    skipped because the output exists, cannot run, to predict); the job loads the
+    model once and works through them one by one. A case that fails is recorded
+    with its reason and the rest go on. Segmentations go to ``output_dir``
+    (default ``<nnunet_dir>/predictions/<Dataset>``) as
+    ``<case>_<Dataset>_seg<ending>``.
+
+    Follow it with job_status(job_id), stop it with stop_job(job_id). Calling
+    start_prediction again with the same arguments after a stop or interruption
+    continues: finished cases are skipped.
+
+    Args:
+        images: As predict.
+        model_dir: As predict.
+        dataset: As predict.
+        configuration: As predict.
+        trainer: As predict.
+        plans: As predict.
+        folds: As predict.
+        checkpoint: As predict.
+        output_dir: As predict (default ``<nnunet_dir>/predictions/<Dataset>``,
+            or next to the first image for ``images``).
+        device: As predict.
+        use_mirroring: As predict.
+        tile_step_size: As predict.
+        save_probabilities: As predict.
+        input_dir: As predict.
+        pattern: As predict.
+        cases_table: As predict.
+        path_column: As predict.
+        case_column: As predict.
+        path_template: As predict.
+        filter: As predict.
+        skip_existing: As predict.
+        allow_concurrent: Start even while a training or another prediction job
+            runs (they share the GPU and slow each other down).
+        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+
+    Returns:
+        ``StartPredictionResult``: ``job_id``, status, ``batch`` counts, the output
+        folder and how long the job keeps running (``note``).
+
+    Raises:
+        FileNotFoundError: the model, the folder or the table is missing.
+        ValueError: the cases cannot be named this way (the message says why).
+        RuntimeError: another GPU job runs, or this one already does.
+    """
+    arguments: dict[str, Any] = {
+        "images": images,
+        "model_dir": model_dir,
+        "dataset": dataset,
+        "configuration": configuration,
+        "trainer": trainer,
+        "plans": plans,
+        "folds": folds,
+        "checkpoint": checkpoint,
+        "output_dir": output_dir,
+        "device": device,
+        "use_mirroring": use_mirroring,
+        "tile_step_size": tile_step_size,
+        "save_probabilities": save_probabilities,
+        "input_dir": input_dir,
+        "pattern": pattern,
+        "cases_table": cases_table,
+        "path_column": path_column,
+        "case_column": case_column,
+        "path_template": path_template,
+        "filter": filter,
+        "skip_existing": skip_existing,
+        "allow_concurrent": allow_concurrent,
+        "nnunet_dir": nnunet_dir,
+    }
+    job = prepare_start_prediction(**arguments)
+    counts: BatchCounts = job["batch"]
+    dirs: NnunetDirs = job["dirs"]
+    job_id = str(job["job_id"])
+    dataset_name = str(job["dataset"])
+    model = str(job["state"]["model_dir"])
+    if counts["to_predict"] == 0:
+        return {
+            "dataset": dataset_name,
+            "model_dir": model,
+            "output_dir": counts["output_dir"],
+            "batch": counts,
+            "job_id": None,
+            "status": "nothing to do",
+            "log": None,
+            "error": None,
+            "note": "No job was started: every case is already done or cannot run.",
+            "_render": (
+                "DISPLAY RULES:\nSay no job was started and why: batch.skipped cases already "
+                "have their output in output_dir (skip_existing=False redoes them) and "
+                "batch.failed cases cannot run (give each reason)."
+            ),
+        }
+    started = background.start(
+        dirs, job_id, "start_prediction", arguments, gpu=True, allow_concurrent=allow_concurrent
+    )
+    render = background.started_render(
+        started,
+        what="prediction",
+        report="job_id, the model, batch (found, skipped, to_predict, failed with reasons) "
+        "and output_dir (where the segmentations are written)",
+        resume="call start_prediction again with the same arguments: finished cases are skipped",
+    )
+    out: StartPredictionResult = {
+        "dataset": dataset_name,
+        "model_dir": model,
+        "output_dir": counts["output_dir"],
+        "batch": counts,
+        "job_id": job_id,
+        "status": str(started["status"]),
+        "log": str(started["log"]),
+        "error": started.get("error"),
+        "note": str(started["note"]),
+        "_render": render,
+    }
+    if started.get("medmcp_job"):
+        out["medmcp_job"] = started["medmcp_job"]
+    return out

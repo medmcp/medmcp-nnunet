@@ -160,13 +160,55 @@ def _intensity(path: str) -> dict[str, float]:
     return {"min": float(finite.min()), "p01": float(np.percentile(sample, 1))}
 
 
+def _predict_case(pred, pre, files: list[str], final: str, save_probabilities: bool) -> JsonDict:
+    """Preprocess, predict and export one case; return what the caller reports."""
+    import numpy as np
+    import torch
+
+    from medmcp_nnunet.tools._nn.export import export_case
+
+    ending = pred.dataset_json["file_ending"]
+    data, _, props = pre.run_case(
+        files, None, pred.plans_manager, pred.configuration_manager, pred.dataset_json
+    )
+    if not np.isfinite(data).all():
+        # nnU-Net would z-score the whole image to NaN and write an empty mask.
+        raise ValueError(
+            f"{Path(files[0]).name} (or another channel of this case) contains NaN or "
+            "infinite values, which nnU-Net cannot normalise: the result would be an "
+            "empty or meaningless mask. Replace them (e.g. with 0 or the background "
+            "value) and predict again."
+        )
+    intensity = [_intensity(f) for f in files]
+    logits = pred.predict_logits_from_preprocessed_data(torch.from_numpy(data))
+    del data
+    # Write under a hidden name and rename, so an interrupted call never leaves a
+    # truncated segmentation under the final name.
+    final_p = Path(final)
+    partial = str(final_p.with_name(".partial_" + final_p.name))
+    info = export_case(pred, logits, props, partial, save_probabilities=save_probabilities)
+    del logits
+    for ext in (ending, ".npz", ".pkl"):
+        if Path(partial + ext).is_file():
+            os.replace(partial + ext, final + ext)
+    return {
+        "output": final + ending,
+        "plan": pred.last_plan,
+        "export": info["export_device"],
+        "intensity": intensity,
+    }
+
+
+def _error_text(exc: BaseException) -> str:
+    text = str(exc).strip() or type(exc).__name__
+    return text if isinstance(exc, ValueError) else f"{type(exc).__name__}: {text}"
+
+
 def _predict(req: JsonDict) -> JsonDict:
     # Chunk regions change shape from image to image; expandable segments keep the
     # caching allocator from fragmenting over them. Read at CUDA initialization.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
-
-    from medmcp_nnunet.tools._nn.export import export_case
 
     device = _device(req["device"])
     t0 = time.monotonic()
@@ -174,44 +216,31 @@ def _predict(req: JsonDict) -> JsonDict:
     loaded = time.monotonic()
     ending = pred.dataset_json["file_ending"]
     pre = pred.configuration_manager.preprocessor_class(verbose=False)
-    import numpy as np
+    # A batch goes on past a failed case and reports it; a single case raises.
+    keep_going = bool(req.get("continue_on_error"))
 
-    written, plans, exports, intensity = [], [], [], []
+    written, plans, exports, intensity, failed = [], [], [], [], []
     try:
-        for files, final in zip(req["cases"], req["outputs"], strict=True):
-            data, _, props = pre.run_case(
-                files, None, pred.plans_manager, pred.configuration_manager, pred.dataset_json
-            )
-            if not np.isfinite(data).all():
-                # nnU-Net would z-score the whole image to NaN and write an empty mask.
-                raise ValueError(
-                    f"{Path(files[0]).name} (or another channel of this case) contains NaN or "
-                    "infinite values, which nnU-Net cannot normalise: the result would be an "
-                    "empty or meaningless mask. Replace them (e.g. with 0 or the background "
-                    "value) and predict again."
-                )
-            intensity.append([_intensity(f) for f in files])
-            logits = pred.predict_logits_from_preprocessed_data(torch.from_numpy(data))
-            del data
-            # Write under a hidden name and rename, so an interrupted call never
-            # leaves a truncated segmentation under the final name.
-            final_p = Path(final)
-            partial = str(final_p.with_name(".partial_" + final_p.name))
-            info = export_case(
-                pred, logits, props, partial, save_probabilities=bool(req["save_probabilities"])
-            )
-            del logits
-            for ext in (ending, ".npz", ".pkl"):
-                if Path(partial + ext).is_file():
-                    os.replace(partial + ext, final + ext)
-            written.append(final + ending)
-            plans.append(pred.last_plan)
-            exports.append(info["export_device"])
+        for i, (files, final) in enumerate(zip(req["cases"], req["outputs"], strict=True)):
+            try:
+                one = _predict_case(pred, pre, files, final, bool(req["save_probabilities"]))
+            except Exception as exc:
+                if not keep_going:
+                    raise
+                failed.append({"index": i, "error": _error_text(exc)})
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+                continue
+            written.append(one["output"])
+            plans.append(one["plan"])
+            exports.append(one["export"])
+            intensity.append(one["intensity"])
     finally:
         if device == "cuda":
             torch.cuda.empty_cache()
     return {
         "outputs": written,
+        "failed": failed,
         "file_ending": ending,
         "device": device,
         "num_folds": len(pred.list_of_parameters),
@@ -225,6 +254,82 @@ def _predict(req: JsonDict) -> JsonDict:
         "export_device": exports,
         "load_sec": round(loaded - t0, 2),
         "predict_sec": round(time.monotonic() - loaded, 2),
+    }
+
+
+def run_batch(request: JsonDict, update_state) -> JsonDict:
+    """Predict a batch in a background job, one case at a time, recording progress.
+
+    ``request``: model_dir, folds, checkpoint, device, use_mirroring,
+    tile_step_size, save_probabilities, skip_existing, file_ending and ``cases``
+    (``[{"case_id", "files", "output"}]``, ``output`` without its ending).
+    ``update_state`` merges keys into the job's state.json. A case whose output
+    appeared since the job was asked for is skipped (skip_existing); a case that
+    fails is recorded with its reason and the batch goes on.
+    """
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import torch
+
+    cases = request["cases"]
+    ending = str(request.get("file_ending") or ".nii.gz")
+    progress = {
+        "total": len(cases),
+        "done": 0,
+        "written": 0,
+        "skipped": 0,
+        "failed": 0,
+        "current": None,
+        "case_sec_mean": None,
+    }
+    failed: list[JsonDict] = []
+    update_state({"status": "running", "phase": "loading model", "progress": progress})
+    device = _device(request["device"])
+    t0 = time.monotonic()
+    pred, _ = _predictor(request, device)
+    pre = pred.configuration_manager.preprocessor_class(verbose=False)
+    ending = pred.dataset_json.get("file_ending", ending)
+    load_sec = round(time.monotonic() - t0, 2)
+    print(f"[medmcp-nnunet] model loaded in {load_sec}s on {device}", flush=True)
+    update_state({"phase": "predicting", "device": device, "load_sec": load_sec})
+    started = time.monotonic()
+    predicted = 0
+    for case in cases:
+        final = case["output"]
+        progress["current"] = case["case_id"]
+        Path(final).parent.mkdir(parents=True, exist_ok=True)
+        if request.get("skip_existing", True) and Path(final + ending).is_file():
+            progress["skipped"] += 1
+        else:
+            t_case = time.monotonic()
+            try:
+                _predict_case(pred, pre, case["files"], final, bool(request["save_probabilities"]))
+            except Exception as exc:
+                progress["failed"] += 1
+                failed.append({"case": case["case_id"], "reason": _error_text(exc)})
+                print(f"[medmcp-nnunet] {case['case_id']} failed: {exc}", flush=True)
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+            else:
+                progress["written"] += 1
+                print(
+                    f"[medmcp-nnunet] {case['case_id']} -> {final + ending} "
+                    f"({time.monotonic() - t_case:.1f}s)",
+                    flush=True,
+                )
+            predicted += 1
+            progress["case_sec_mean"] = round((time.monotonic() - started) / predicted, 2)
+        progress["done"] += 1
+        update_state({"progress": progress, "failed_cases": failed})
+    progress["current"] = None
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    update_state({"progress": progress, "failed_cases": failed})
+    return {
+        "progress": progress,
+        "failed_cases": failed,
+        "device": device,
+        "trainer_fallback": getattr(pred, "medmcp_trainer_fallback", None),
+        "predict_sec": round(time.monotonic() - started, 2),
     }
 
 

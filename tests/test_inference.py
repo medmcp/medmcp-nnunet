@@ -115,7 +115,13 @@ def test_predict_worker_exits_after_call_while_training(dirs: NnunetDirs, tmp_pa
                 "heartbeat_at": time.time(),
             },
         )
-        predict([img], model_dir=mdir, output_dir=tmp_path / "o", nnunet_dir=dirs.root)
+        predict(
+            [img],
+            model_dir=mdir,
+            output_dir=tmp_path / "o",
+            skip_existing=False,
+            nnunet_dir=dirs.root,
+        )
     assert [c["_kw"]["one_shot"] for c in calls] == [False, True]
 
 

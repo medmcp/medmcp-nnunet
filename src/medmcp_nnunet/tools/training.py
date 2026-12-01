@@ -276,12 +276,14 @@ def _start(
         dataset, str(request["configuration"]), fold, str(request["trainer"]), str(request["plans"])
     )
     _reap()
-    others = [s for s in _jobs.active_jobs(dirs) if s.get("job_id") != job_id]
+    others = [
+        s for s in _jobs.active_jobs(dirs, kinds=_jobs.GPU_KINDS) if s.get("job_id") != job_id
+    ]
     if others and not allow_concurrent:
         names = ", ".join(str(s.get("job_id")) for s in others)
         raise RuntimeError(
-            f"Another training is running ({names}). Two trainings share one GPU and slow "
-            "each other down; stop it first, or pass allow_concurrent=True."
+            f"Another training or prediction job is running ({names}). Two jobs share one "
+            "GPU and slow each other down; stop it first, or pass allow_concurrent=True."
         )
     jdir = _jobs.job_dir(dirs, job_id)
     current = _jobs.read_state(jdir)
@@ -775,7 +777,7 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
         if dirs.jobs.is_dir():
             for jdir in sorted(dirs.jobs.iterdir()):
                 state = _jobs.read_state(jdir)
-                if state is not None:
+                if state is not None and _jobs.kind_of(state) == "train":
                     jobs.append(_job_summary(dirs, state, detailed=False))
         return {
             "nnunet_dir": str(dirs.root),
