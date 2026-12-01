@@ -17,6 +17,9 @@ from medmcp_nnunet.server import mcp
 EXPECTED: dict[str, Effect] = {
     "list_models": "read_only",
     "predict": "writes_new",
+    "start_prediction": "writes_new",
+    "job_status": "read_only",
+    "stop_job": "writes_new",
     "install_model": "destructive",
     "export_model": "writes_new",
     "create_dataset": "destructive",

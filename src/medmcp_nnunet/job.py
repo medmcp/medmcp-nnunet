@@ -1,6 +1,7 @@
 r"""``medmcp-nnunet-job``: the standalone background-job entrypoint.
 
-Training runs here, never in the MCP server. The job needs nothing from the
+Training, large prediction batches and planning/preprocessing run here, never in
+the MCP server. The job needs nothing from the
 server: it takes its parameters on the command line, writes its state, log and
 nnU-Net's results to files under the workspace, and can therefore be launched by
 anything that runs the stack image with the workspace mounted --
@@ -17,7 +18,8 @@ anything that runs the stack image with the workspace mounted --
 
 Usage::
 
-    medmcp-nnunet-job call start_training|resume_training '<JSON arguments>'
+    medmcp-nnunet-job call start_training|resume_training|start_prediction|plan_and_preprocess \
+        '<JSON arguments>'
 
     medmcp-nnunet-job train --dataset 4 --configuration 3d_fullres --fold 0 \
         [--trainer nnUNetTrainer] [--plans nnUNetPlans] [--continue] \
@@ -60,7 +62,12 @@ def _fmt_minutes(seconds: float) -> str:
 
 
 def core_progress(state: JsonDict) -> JsonDict | None:
-    """Epoch, best EMA pseudo-Dice and time left, as the core's jobs list shows it."""
+    """Progress as the core's jobs list shows it: epochs for a training, cases otherwise."""
+    kind = state.get("kind", "train")
+    if kind == "predict":
+        return _predict_progress(state)
+    if kind == "preprocess":
+        return _preprocess_progress(state)
     folder = state.get("output_folder")
     num_epochs = state.get("num_epochs")
     if not folder:
@@ -83,6 +90,32 @@ def core_progress(state: JsonDict) -> JsonDict | None:
     out: JsonDict = {"text": " · ".join(parts)}
     if fraction is not None:
         out["fraction"] = round(fraction, 4)
+    return out
+
+
+def _predict_progress(state: JsonDict) -> JsonDict | None:
+    progress: JsonDict = dict(state.get("progress") or {})
+    total = progress.get("total")
+    if not isinstance(total, int) or total <= 0:
+        return {"text": str(state.get("phase") or "starting")}
+    done = int(progress.get("done") or 0)
+    parts = [f"case {done}/{total}"]
+    if progress.get("failed"):
+        parts.append(f"{progress['failed']} failed")
+    mean = progress.get("case_sec_mean")
+    to_go = total - done
+    if isinstance(mean, int | float) and to_go > 0:
+        parts.append(f"~{_fmt_minutes(to_go * float(mean))} left")
+    return {"fraction": round(min(1.0, done / total), 4), "text": " · ".join(parts)}
+
+
+def _preprocess_progress(state: JsonDict) -> JsonDict | None:
+    from medmcp_nnunet.tools.dataset import preprocess_progress
+
+    progress = preprocess_progress(state)
+    out: JsonDict = {"text": str(progress.get("text") or "planning")}
+    if isinstance(progress.get("fraction"), float):
+        out["fraction"] = progress["fraction"]
     return out
 
 
@@ -174,14 +207,16 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("--smauglab-config", default=None, help="SmaugLab JSON config to train with")
     t.add_argument("--npz", action="store_true", help="also save validation softmax")
     t.add_argument("--nnunet-dir", default=None, help="root holding raw/preprocessed/results")
-    c = sub.add_parser("call", help="run an approved start/resume_training call as a job")
+    c = sub.add_parser("call", help="run an approved job tool call (see JOB_TOOLS) as a job")
     c.add_argument("tool", choices=sorted(JOB_TOOLS))
     c.add_argument("arguments", help="the tool call's arguments, as one JSON object")
     return p
 
 
 # The tools whose calls a core may run as a job (as the image label declares).
-JOB_TOOLS = frozenset({"start_training", "resume_training"})
+JOB_TOOLS = frozenset(
+    {"start_training", "resume_training", "start_prediction", "plan_and_preprocess"}
+)
 
 
 def call(tool: str, arguments: str) -> int:
@@ -204,6 +239,8 @@ def call(tool: str, arguments: str) -> int:
         print("arguments must be a JSON object", file=sys.stderr)
         return 2
     kwargs: JsonDict = parsed  # pyright: ignore[reportUnknownVariableType]
+    if tool in {"start_prediction", "plan_and_preprocess"}:
+        return _call_work(tool, kwargs)
     prepare = training.prepare_start if tool == "start_training" else training.prepare_resume
     try:
         dirs, request = validate_call(prepare)(**kwargs)
@@ -212,6 +249,107 @@ def call(tool: str, arguments: str) -> int:
         return 1
     argv = training.job_argv(dirs, request, continue_training=tool == "resume_training")
     return train(_parser().parse_args(argv))
+
+
+def _call_work(tool: str, kwargs: JsonDict) -> int:
+    """Validate a start_prediction / plan_and_preprocess call again, then run it here."""
+    from pydantic import ValidationError, validate_call
+
+    from medmcp_nnunet.tools import dataset, inference
+
+    try:
+        if tool == "start_prediction":
+            job = validate_call(inference.prepare_start_prediction)(**kwargs)
+        else:
+            job = validate_call(dataset.prepare_plan)(**kwargs)
+    except (ValidationError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        print(f"{tool} refused: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    return run_work(job)
+
+
+def run_work(job: JsonDict) -> int:
+    """Run a prediction batch or a planning/preprocessing job; its exit code.
+
+    ``job``: ``kind`` ("predict" / "preprocess"), ``job_id``, ``dirs`` and the
+    ``request`` its runner takes. Shares the training job's state file, heartbeat,
+    stop request and log (see :mod:`medmcp_nnunet.tools._jobs`).
+    """
+    dirs = job["dirs"]
+    dirs.ensure()
+    kind = str(job["kind"])
+    job_id = str(job["job_id"])
+    request: JsonDict = dict(job["request"])
+    jdir = _jobs.job_dir(dirs, job_id)
+    previous = _jobs.read_state(jdir)
+    if (
+        previous is not None
+        and previous.get("pid") != os.getpid()
+        and _jobs.effective_status(previous) in _jobs.ACTIVE
+    ):
+        print(f"job {job_id} is already running (pid {previous.get('pid')})", file=sys.stderr)
+        return 2
+    log_path = jdir / _jobs.LOG_FILE
+    print(f"[medmcp-nnunet] job {job_id}: logging to {log_path}", flush=True)
+    _redirect_output(log_path)
+    with contextlib.suppress(OSError):
+        os.setpgid(0, 0)  # lead our own group so stop takes nnU-Net's workers with us
+    _jobs.clear_stop(jdir)
+    attempts = list(previous.get("attempts", [])) if previous else []
+    now = time.time()
+    attempts.append({"started_at": now})
+    state: JsonDict = {
+        "job_id": job_id,
+        "kind": kind,
+        "status": "starting",
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "started_at": now,
+        "finished_at": None,
+        "exit_code": None,
+        "error": None,
+        "result": None,
+        "nnunet_dir": str(dirs.root),
+        "core_job_id": os.environ.get("MEDMCP_JOB_ID") or None,
+        "log": str(log_path),
+        "request": request,
+        "attempts": attempts,
+        **dict(job.get("state") or {}),
+    }
+    runner = _Job(jdir, state)
+    runner.update({})
+    print(
+        f"[medmcp-nnunet] {time.strftime('%Y-%m-%d %H:%M:%S')} {kind} job {job_id} starting "
+        f"(pid {os.getpid()}, host {socket.gethostname()})",
+        flush=True,
+    )
+
+    def _on_sigterm(signum: int, frame: object) -> None:
+        runner.stop()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    threading.Thread(target=runner.heartbeat_loop, name="heartbeat", daemon=True).start()
+    os.environ.update(dirs.env())
+    with_ext_trainers(os.environ)
+    os.environ.setdefault("nnUNet_compile", "f")
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    try:
+        if kind == "predict":
+            from medmcp_nnunet.tools import _run_predict
+
+            result = _run_predict.run_batch(request, runner.update)  # pyright: ignore[reportUnknownMemberType]
+        else:
+            from medmcp_nnunet.tools.dataset import run_plan
+
+            result = run_plan(dirs, request, runner.update)
+    except BaseException as exc:
+        traceback.print_exc()
+        sys.stdout.flush()
+        runner.finish("failed", 1, error=f"{type(exc).__name__}: {exc}")
+        return 1
+    runner.finish("done", 0, result=result)
+    print(f"[medmcp-nnunet] {time.strftime('%Y-%m-%d %H:%M:%S')} job {job_id} done", flush=True)
+    return 0
 
 
 def _job_copy(jdir: Path, config: str | None) -> str | None:

@@ -11,6 +11,9 @@ from medmcp_nnunet.server import mcp
 EXPECTED_TOOLS = {
     "list_models",
     "predict",
+    "start_prediction",
+    "job_status",
+    "stop_job",
     "install_model",
     "export_model",
     "create_dataset",

@@ -5,7 +5,7 @@ import re
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from medmcp_nnunet.tools._paths import (
     DATASET_RE,
@@ -16,10 +16,7 @@ from medmcp_nnunet.tools._paths import (
     resolve_dirs,
 )
 from medmcp_nnunet.tools._proc import read_tail, run_runner
-from medmcp_nnunet.tools._sysinfo import available_cpus
-
-# nnUNetv2_plan_and_preprocess's per-configuration -np defaults (2.8.1); -npfp is 8.
-_NNUNET_DEFAULT_NP = {"2d": 8, "3d_fullres": 4, "3d_lowres": 8}
+from medmcp_nnunet.tools._sysinfo import available_cpus, available_memory_bytes
 
 JsonDict = dict[str, Any]
 
@@ -62,7 +59,7 @@ class CreateDatasetResult(TypedDict):
 
 
 class PlanResult(TypedDict):
-    """Result of plan_and_preprocess."""
+    """What a finished plan_and_preprocess job reports (job_status ``result``)."""
 
     dataset: str
     plans: str
@@ -484,7 +481,105 @@ def _summarise_plans(plans_file: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def plan_and_preprocess(
+class PlanJobResult(TypedDict):
+    """Result of plan_and_preprocess (the job it started)."""
+
+    job_id: str
+    status: str
+    dataset: str
+    plans: str
+    configurations: list[str]
+    num_processes: int
+    num_processes_fingerprint: int
+    num_processes_note: str
+    log: str
+    error: str | None
+    note: str
+    _render: str
+    medmcp_job: NotRequired[dict[str, Any]]
+
+
+#: Peak memory of one nnU-Net preprocessing worker per voxel of the resampled case,
+#: per channel and fixed (segmentation, float64 resampling buffers, foreground
+#: locations): the data is held as loaded and as resampled (float32), skimage
+#: resamples through float64, and the seg is resampled per label.
+_BYTES_PER_VOXEL_CHANNEL = 12
+_BYTES_PER_VOXEL_FIXED = 28
+#: The fingerprint step only loads image + seg and collects foreground intensities.
+_FINGERPRINT_BYTES_PER_VOXEL = 12
+#: Share of the available memory the workers may take together.
+_MEMORY_SHARE = 0.7
+
+
+def _raw_headers(raw_dir: Path) -> list[tuple[list[int], list[float]]]:
+    """Size and spacing of each training case's first channel, from the headers."""
+    import SimpleITK as sitk  # noqa: N813
+
+    out: list[tuple[list[int], list[float]]] = []
+    images = raw_dir / "imagesTr"
+    if not images.is_dir():
+        return out
+    for p in sorted(images.iterdir()):
+        if p.name.startswith(".") or not image_stem(p).endswith("_0000"):
+            continue
+        reader: Any = sitk.ImageFileReader()
+        reader.SetFileName(str(p))
+        try:
+            reader.ReadImageInformation()
+        except RuntimeError:
+            continue
+        out.append(([int(n) for n in reader.GetSize()], [float(v) for v in reader.GetSpacing()]))
+    return out
+
+
+def default_configurations(headers: list[tuple[list[int], list[float]]]) -> list[str]:
+    """``["3d_fullres"]`` for 3D data, ``["2d"]`` for 2D images (one slice or 2 axes)."""
+    if headers and all(len(size) == 2 or 1 in size[:3] for size, _ in headers):
+        return ["2d"]
+    return ["3d_fullres"]
+
+
+def choose_num_processes(
+    headers: list[tuple[list[int], list[float]]],
+    num_channels: int,
+    cpus: int,
+    memory: int | None,
+) -> tuple[int, int, str]:
+    """Worker processes for preprocessing and for the fingerprint: ``(np, npfp, note)``.
+
+    Every CPU, capped so the workers' peak memory fits in 70 % of the available
+    memory. A worker's peak is estimated from the largest case after resampling to
+    the median spacing (what 3d_fullres targets): ``(12 * channels + 28)`` bytes per
+    voxel. nnU-Net's own default for 3d_fullres is 4 workers whatever the machine.
+    """
+    if not headers:
+        n = max(1, cpus)
+        return n, n, f"{n} processes (one per CPU; image sizes unknown)"
+    dims = min(len(sp) for _, sp in headers)
+    median = [sorted(sp[d] for _, sp in headers)[len(headers) // 2] for d in range(dims)]
+    largest = 0.0
+    for size, sp in headers:
+        vox = 1.0
+        for d in range(dims):
+            vox *= size[d] * sp[d] / median[d] if median[d] > 0 else size[d]
+        largest = max(largest, vox)
+    per_proc = largest * (_BYTES_PER_VOXEL_CHANNEL * num_channels + _BYTES_PER_VOXEL_FIXED)
+    per_fp = largest * (_FINGERPRINT_BYTES_PER_VOXEL * num_channels + 4)
+    if memory is None or per_proc <= 0:
+        n = max(1, cpus)
+        return n, n, f"{n} processes (one per CPU; available memory unknown)"
+    budget = memory * _MEMORY_SHARE
+    n = max(1, min(cpus, int(budget // per_proc)))
+    nfp = max(1, min(cpus, int(budget // max(per_fp, 1.0))))
+    note = (
+        f"{n} preprocessing processes ({cpus} CPUs; largest case ~{largest / 1e6:.1f} M voxels "
+        f"after resampling, ~{per_proc / 2**30:.2f} GiB per process of "
+        f"{memory / 2**30:.0f} GiB available)"
+    )
+    return n, nfp, note
+
+
+def prepare_plan(
     dataset: str | int,
     configurations: list[str] | None = None,
     planner: Planner = "ExperimentPlanner",
@@ -493,74 +588,114 @@ def plan_and_preprocess(
     gpu_memory_target_gb: float | None = None,
     clean: bool = False,
     nnunet_dir: Path | None = None,
-) -> PlanResult:
-    """Run nnU-Net's fingerprinting, experiment planning and preprocessing.
+) -> dict[str, Any]:
+    """Validate a ``plan_and_preprocess`` call; return the job to run.
 
-    Equivalent to ``nnUNetv2_plan_and_preprocess -d <id> -c <configurations>
-    [--verify_dataset_integrity]``. Must run once per dataset before training.
-    Runs synchronously; small datasets take a minute or two, large 3D CT/MR
-    datasets can take an hour or more.
-
-    Args:
-        dataset: Dataset id (``"4"``) or full name (``"Dataset004_Hippocampus"``).
-        configurations: Configurations to preprocess. Default ``["2d",
-            "3d_fullres"]``. ``3d_lowres`` only exists for large images (needed for
-            the cascade). Configurations the plans do not define are skipped.
-        planner: ``"ExperimentPlanner"`` (default; plans ``nnUNetPlans``) or a
-            residual-encoder preset ``"nnUNetPlannerResEncM"`` / ``"...L"`` /
-            ``"...XL"`` (VRAM targets 8 / 24 / 40 GB; the default targets 8 GB).
-        verify_dataset_integrity: Run nnU-Net's dataset checks first (recommended).
-        num_processes: Worker processes for preprocessing (default: nnU-Net's, 8 for
-            2d and 4 for 3d, capped by the container's CPUs). Lower it if the
-            machine runs out of RAM.
-        gpu_memory_target_gb: Override the planner's VRAM target. Changes patch and
-            batch size; only for experts, after a default baseline.
-        clean: Recompute the dataset fingerprint (needed after changing the data).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
-
-    Returns:
-        ``PlanResult``: the plans identifier, a summary of every planned
-        configuration (patch size, batch size, spacing, network), which ones were
-        preprocessed, elapsed time and the log path.
+    Shared by the tool and by ``medmcp-nnunet-job call plan_and_preprocess``.
 
     Raises:
-        RuntimeError: nnU-Net failed (e.g. dataset integrity errors); the message
-            carries the end of its log.
+        As ``plan_and_preprocess``.
     """
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
     name = find_dataset_name(dirs, dataset)
-    if not (dirs.raw / name / "dataset.json").is_file():
-        raise FileNotFoundError(
-            f"{dirs.raw / name / 'dataset.json'} not found; create_dataset first."
+    ds_json = dirs.raw / name / "dataset.json"
+    if not ds_json.is_file():
+        raise FileNotFoundError(f"{ds_json} not found; create_dataset first.")
+    meta: JsonDict = json.loads(ds_json.read_text())
+    num_channels = max(1, len(dict(meta.get("channel_names", meta.get("modality", {"0": ""})))))
+    headers = _raw_headers(dirs.raw / name)
+    configs = list(configurations) if configurations else default_configurations(headers)
+    if num_processes is not None:
+        n = nfp = max(1, int(num_processes))
+        np_note = f"{n} processes (as requested)"
+    else:
+        n, nfp, np_note = choose_num_processes(
+            headers, num_channels, available_cpus(), available_memory_bytes()
         )
-    configs = configurations or ["2d", "3d_fullres"]
     did = int(name[len("Dataset") : len("Dataset") + 3])
     args = ["-d", str(did), "-c", *configs, "-pl", planner, "--no_pbar"]
     if verify_dataset_integrity:
         args.append("--verify_dataset_integrity")
-    if num_processes is not None:
-        args += ["-np", str(int(num_processes)), "-npfp", str(int(num_processes))]
-    else:
-        # nnU-Net's defaults, capped by the CPUs the container may use (nnU-Net
-        # does not see a docker --cpus quota and would oversubscribe it).
-        cpus = available_cpus()
-        defaults = [_NNUNET_DEFAULT_NP.get(c, 4) for c in configs]
-        if cpus < max([8, *defaults]):
-            args += ["-np", *(str(min(d, cpus)) for d in defaults), "-npfp", str(min(8, cpus))]
+    args += ["-np", *([str(n)] * len(configs)), "-npfp", str(nfp)]
     if gpu_memory_target_gb is not None:
         args += ["-gpu_memory_target", str(float(gpu_memory_target_gb))]
     if clean:
         args.append("--clean")
+    plans_id = PLANS_FOR_PLANNER[planner]
+    return {
+        "kind": "preprocess",
+        "job_id": f"preprocess__{name}__{plans_id}",
+        "dirs": dirs,
+        "request": {
+            "dataset_name": name,
+            "configurations": configs,
+            "plans": plans_id,
+            "argv": args,
+            "num_processes": n,
+            "num_processes_fingerprint": nfp,
+            "num_processes_note": np_note,
+            "num_cases": len(headers),
+        },
+        "state": {},
+    }
 
+
+def preprocess_progress(state: JsonDict) -> JsonDict:
+    """Cases preprocessed so far (files nnU-Net has written), from a job's state."""
+    req: JsonDict = dict(state.get("request") or {})
+    total = req.get("num_cases")
+    root = state.get("nnunet_dir")
+    name = req.get("dataset_name")
+    if not root or not name:
+        return {"text": "starting"}
+    pre = Path(str(root)) / "preprocessed" / str(name)
+    plans_file = pre / f"{req.get('plans', 'nnUNetPlans')}.json"
+    if not plans_file.is_file():
+        return {"text": "fingerprint and planning"}
+    try:
+        planned: JsonDict = dict(json.loads(plans_file.read_text()).get("configurations", {}))
+    except (OSError, json.JSONDecodeError):
+        return {"text": "planning"}
+    parts: list[str] = []
+    fractions: list[float] = []
+    for c in req.get("configurations", []):
+        data_id = dict(planned.get(c, {})).get("data_identifier")
+        folder = pre / str(data_id) if data_id else None
+        n = 0
+        if folder is not None and folder.is_dir():
+            n = len(list(folder.glob("*.pkl")))
+        if isinstance(total, int) and total > 0:
+            parts.append(f"{c}: {n}/{total} cases")
+            fractions.append(min(1.0, n / total))
+        else:
+            parts.append(f"{c}: {n} cases")
+    out: JsonDict = {"text": "preprocessing " + ", ".join(parts)}
+    if fractions:
+        out["fraction"] = round(sum(fractions) / len(fractions), 4)
+    return out
+
+
+def run_plan(dirs: Any, request: JsonDict, update_state: Any = None) -> PlanResult:
+    """Run nnU-Net's plan_and_preprocess for a prepared request (in the job).
+
+    Raises:
+        RuntimeError: nnU-Net failed; the message leads with its integrity errors.
+    """
+    name = str(request["dataset_name"])
+    configs: list[str] = list(request["configurations"])
     log_path = (
         dirs.preprocessed / name / f"plan_and_preprocess_{time.strftime('%Y%m%d_%H%M%S')}.log"
     )
+    if update_state is not None:
+        update_state({"status": "running", "plan_log": str(log_path)})
+    print(f"[medmcp-nnunet] nnUNetv2_plan_and_preprocess {' '.join(request['argv'])}", flush=True)
+    print(f"[medmcp-nnunet] {request.get('num_processes_note')}; log {log_path}", flush=True)
     t0 = time.monotonic()
     try:
         run_runner(
             "medmcp_nnunet.tools._run_cli",
-            {"entry": "plan_and_preprocess", "argv": args},
+            {"entry": "plan_and_preprocess", "argv": list(request["argv"])},
             env=dirs.env(),
             log_path=log_path,
         )
@@ -575,7 +710,7 @@ def plan_and_preprocess(
             f"them first) and run plan_and_preprocess again. Full log: {log_path}"
         ) from exc
     elapsed = round(time.monotonic() - t0, 1)
-    plans_id = PLANS_FOR_PLANNER[planner]
+    plans_id = str(request["plans"])
     plans_file = dirs.preprocessed / name / f"{plans_id}.json"
     if not plans_file.is_file():
         raise RuntimeError(
@@ -602,6 +737,12 @@ def plan_and_preprocess(
                 f"{c} was not planned for {name}, so nothing was preprocessed for it "
                 f"(planned: {', '.join(sorted(planned))}).{why}"
             )
+    not_done = sorted(c for c in planned if c not in done and "inherits_from" not in planned[c])
+    if not_done:
+        warnings.append(
+            f"Planned but not preprocessed: {', '.join(not_done)}. To train one of them, run "
+            f"plan_and_preprocess with configurations={[*done, not_done[0]]!r}."
+        )
     return {
         "dataset": name,
         "plans": plans_id,
@@ -610,11 +751,93 @@ def plan_and_preprocess(
         "elapsed_sec": elapsed,
         "log": str(log_path),
         "warnings": warnings,
-        "_render": (
-            "DISPLAY RULES:\nReport the plans identifier, elapsed time, and a table of the "
-            "configurations (patch_size, batch_size, spacing, network). Mark which were "
-            "preprocessed and show every entry of warnings.\nNEXT ACTION: ask which "
-            "configuration and fold to train (start_training), mentioning the time "
-            "expectations from the training skill."
-        ),
+        "_render": "",
     }
+
+
+def plan_and_preprocess(
+    dataset: str | int,
+    configurations: list[str] | None = None,
+    planner: Planner = "ExperimentPlanner",
+    verify_dataset_integrity: bool = True,
+    num_processes: int | None = None,
+    gpu_memory_target_gb: float | None = None,
+    clean: bool = False,
+    nnunet_dir: Path | None = None,
+) -> PlanJobResult:
+    """Start nnU-Net's fingerprinting, planning and preprocessing as a background job.
+
+    Equivalent to ``nnUNetv2_plan_and_preprocess -d <id> -c <configurations>
+    [--verify_dataset_integrity]``. Must run once per dataset before training.
+    Returns at once with a ``job_id``; job_status(job_id) shows the progress and,
+    when done, the plans (patch and batch size, spacing, network per
+    configuration). Small datasets take a minute or two, large 3D CT/MR datasets an
+    hour or more.
+
+    Args:
+        dataset: Dataset id (``"4"``) or full name (``"Dataset004_Hippocampus"``).
+        configurations: Configurations to preprocess. Default: only what will be
+            trained -- ``["3d_fullres"]`` for 3D images, ``["2d"]`` for 2D images.
+            Add ``"2d"`` (``["2d", "3d_fullres"]``) only to also train a 2D model
+            (faster, for very anisotropic data). ``3d_lowres`` only exists for large
+            images (needed for the cascade). All configurations are planned either
+            way; preprocessing a skipped one later needs another call.
+        planner: ``"ExperimentPlanner"`` (default; plans ``nnUNetPlans``) or a
+            residual-encoder preset ``"nnUNetPlannerResEncM"`` / ``"...L"`` /
+            ``"...XL"`` (VRAM targets 8 / 24 / 40 GB; the default targets 8 GB).
+        verify_dataset_integrity: Run nnU-Net's dataset checks first (recommended).
+        num_processes: Worker processes. Default: one per CPU, capped so their
+            memory (estimated from the largest image) fits in the available RAM.
+            Lower it if the job runs out of memory.
+        gpu_memory_target_gb: Override the planner's VRAM target. Changes patch and
+            batch size; only for experts, after a default baseline.
+        clean: Recompute the dataset fingerprint (needed after changing the data).
+        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+
+    Returns:
+        ``PlanJobResult``: job_id, status, the configurations and worker processes
+        it uses, the log and how long the job keeps running (``note``).
+
+    Raises:
+        FileNotFoundError: the dataset has no dataset.json.
+        RuntimeError: the same preprocessing job is already running.
+    """
+    from medmcp_nnunet.tools import background
+
+    arguments: dict[str, Any] = {
+        "dataset": dataset,
+        "configurations": configurations,
+        "planner": planner,
+        "verify_dataset_integrity": verify_dataset_integrity,
+        "num_processes": num_processes,
+        "gpu_memory_target_gb": gpu_memory_target_gb,
+        "clean": clean,
+        "nnunet_dir": nnunet_dir,
+    }
+    job = prepare_plan(**arguments)
+    req: JsonDict = job["request"]
+    job_id = str(job["job_id"])
+    started = background.start(job["dirs"], job_id, "plan_and_preprocess", arguments, gpu=False)
+    render = background.started_render(
+        started,
+        what="preprocessing",
+        report="job_id, dataset, configurations and num_processes_note",
+        resume="call plan_and_preprocess again with the same arguments",
+    )
+    out: PlanJobResult = {
+        "job_id": job_id,
+        "status": str(started["status"]),
+        "dataset": str(req["dataset_name"]),
+        "plans": str(req["plans"]),
+        "configurations": list(req["configurations"]),
+        "num_processes": int(req["num_processes"]),
+        "num_processes_fingerprint": int(req["num_processes_fingerprint"]),
+        "num_processes_note": str(req["num_processes_note"]),
+        "log": str(started["log"]),
+        "error": started.get("error"),
+        "note": str(started["note"]),
+        "_render": render,
+    }
+    if started.get("medmcp_job"):
+        out["medmcp_job"] = started["medmcp_job"]
+    return out

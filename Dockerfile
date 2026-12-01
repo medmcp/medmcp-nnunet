@@ -21,7 +21,7 @@ FROM ${BASE_IMAGE} AS runtime
 # outlives the chat (see README, "Long trainings"). watch_sec: how long the core
 # watches a new job for an immediate failure; shm_size: /dev/shm for the
 # augmentation workers' batches.
-LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills", "job": {"command": ["medmcp-nnunet-job", "call"], "tools": ["start_training", "resume_training"], "shm_size": "16g", "watch_sec": 15}}'
+LABEL org.medmcp.stack='{"name": "medmcp-nnunet", "gpu": true, "tool_timeout_sec": 7200, "skills_path": "/app/src/medmcp_nnunet/skills", "job": {"command": ["medmcp-nnunet-job", "call"], "tools": ["start_training", "resume_training", "start_prediction", "plan_and_preprocess"], "shm_size": "16g", "watch_sec": 15}}'
 
 # What this image is: the stack version (pyproject's, passed in by the image workflow)
 # and the commit it was built from, as the standard OCI labels. A local build without

@@ -122,7 +122,11 @@ def _trained_here(model_dir: Path) -> bool:
         return False
     for jdir in jobs.iterdir():
         state = _jobs.read_state(jdir)
-        req: JsonDict = dict(state.get("request", {})) if state else {}
+        # Only a training job's record says the model was made here; a prediction job
+        # also names its model.
+        if state is None or _jobs.kind_of(state) != "train":
+            continue
+        req: JsonDict = dict(state.get("request", {}))
         if not req or req.get("dataset_name") != model_dir.parent.name:
             continue
         name = model_folder_name(

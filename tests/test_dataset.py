@@ -11,7 +11,7 @@ import SimpleITK as sitk  # noqa: N813
 
 from medmcp_nnunet.tools._paths import NnunetDirs
 from medmcp_nnunet.tools.dataset import create_dataset, plan_and_preprocess
-from tests.conftest import make_preprocessed
+from tests.conftest import make_preprocessed, plan_now
 
 LABELS = ["background", "anterior", "posterior"]
 
@@ -171,9 +171,7 @@ def test_plan_and_preprocess_builds_cli_and_summarises(dirs: NnunetDirs) -> None
         return {}
 
     with patch("medmcp_nnunet.tools.dataset.run_runner", side_effect=fake_runner):
-        r = plan_and_preprocess(
-            "4", configurations=["3d_fullres"], num_processes=2, nnunet_dir=dirs.root
-        )
+        r = plan_now(dirs, configurations=["3d_fullres"], num_processes=2)
     (call,) = calls
     assert call["module"] == "medmcp_nnunet.tools._run_cli"
     argv = call["request"]["argv"]
@@ -214,31 +212,69 @@ def test_case_ids_never_end_in_seg(dirs: NnunetDirs, tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("cpus", "expected"),
-    [(64, None), (6, ["6", "4", "-npfp", "6"]), (2, ["2", "2", "-npfp", "2"])],
-)
-def test_plan_default_processes_capped_by_cpus(
-    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch, cpus: int, expected: list[str] | None
+def test_plan_processes_from_cpus_and_memory() -> None:
+    """One process per CPU, capped by the memory the largest resampled case needs."""
+    from medmcp_nnunet.tools.dataset import choose_num_processes
+
+    small = [([64, 64, 48], [1.0, 1.0, 1.0])] * 3
+    gib = 2**30
+    assert choose_num_processes(small, 1, 20, 100 * gib)[0] == 20
+    big = [([512, 512, 600], [0.8, 0.8, 1.0])] * 3  # ~157 M voxels, ~6 GiB per process
+    n, nfp, note = choose_num_processes(big, 1, 20, 64 * gib)
+    assert 4 <= n < 20 and nfp >= n and "GiB per process" in note
+    assert choose_num_processes(big, 1, 20, 2 * gib)[0] == 1
+    assert choose_num_processes(big, 1, 2, None)[0] == 2
+    # A coarse case is upsampled to the median spacing: it counts larger.
+    mixed = [*small, ([64, 64, 12], [1.0, 1.0, 4.0]), ([64, 64, 48], [1.0, 1.0, 1.0])]
+    assert (
+        choose_num_processes(mixed, 1, 64, 10**9)[0]
+        == choose_num_processes([([64, 64, 48], [1.0, 1.0, 1.0])], 1, 64, 10**9)[0]
+    )
+
+
+def test_plan_defaults_to_3d_fullres_with_every_cpu(
+    dirs: NnunetDirs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """nnU-Net's per-configuration defaults (8 for 2d, 4 for 3d) never exceed the CPU quota."""
+    """Without configurations a 3D dataset preprocesses only 3d_fullres, with all CPUs."""
     from medmcp_nnunet.tools import dataset
 
-    make_preprocessed(dirs, configurations=("2d", "3d_fullres"))
-    monkeypatch.setattr(dataset, "available_cpus", lambda: cpus)
-    calls: list[list[str]] = []
+    images, labels = _cases(tmp_path / "in", n=2)
+    create_dataset(12, "Plan", images, labels, ["MRI"], LABELS, nnunet_dir=dirs.root)
+    monkeypatch.setattr(dataset, "available_cpus", lambda: 16)
+    monkeypatch.setattr(dataset, "available_memory_bytes", lambda: 64 * 2**30)
+    job = dataset.prepare_plan("12", nnunet_dir=dirs.root)
+    argv = job["request"]["argv"]
+    assert argv[argv.index("-c") + 1 : argv.index("-pl")] == ["3d_fullres"]
+    assert argv[argv.index("-np") + 1 :][:3] == ["16", "-npfp", "16"]
+    assert job["job_id"] == "preprocess__Dataset012_Plan__nnUNetPlans"
+    job = dataset.prepare_plan(
+        "12", configurations=["2d", "3d_fullres"], num_processes=3, nnunet_dir=dirs.root
+    )
+    argv = job["request"]["argv"]
+    assert argv[argv.index("-np") + 1 :][:4] == ["3", "3", "-npfp", "3"]
+    assert dataset.default_configurations([([256, 256], [1.0, 1.0])]) == ["2d"]
 
-    def fake_runner(module: str, request: dict[str, Any], **kw: Any) -> dict[str, Any]:
-        calls.append(request["argv"])
-        return {}
 
-    with patch("medmcp_nnunet.tools.dataset.run_runner", side_effect=fake_runner):
-        plan_and_preprocess("4", configurations=["2d", "3d_fullres"], nnunet_dir=dirs.root)
-    (argv,) = calls
-    if expected is None:
-        assert "-np" not in argv
-    else:
-        assert argv[argv.index("-np") + 1 :][:4] == expected
+def test_plan_and_preprocess_starts_a_job(
+    dirs: NnunetDirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool hands the call to the job entrypoint (or to a core that runs jobs)."""
+    from medmcp_nnunet.tools import background
+
+    make_preprocessed(dirs)
+    seen: dict[str, Any] = {}
+
+    def fake_start(d: Any, job_id: str, tool: str, arguments: dict[str, Any], **kw: Any):
+        seen.update(job_id=job_id, tool=tool, arguments=arguments, **kw)
+        return {"status": "running", "error": None, "note": "n", "log": "/x/job.log"}
+
+    monkeypatch.setattr(background, "start", fake_start)
+    r = plan_and_preprocess("4", num_processes=2, nnunet_dir=dirs.root)
+    assert seen["tool"] == "plan_and_preprocess" and seen["gpu"] is False
+    assert seen["arguments"]["num_processes"] == 2
+    assert r["job_id"] == "preprocess__Dataset004_Hippocampus__nnUNetPlans"
+    assert r["status"] == "running" and r["num_processes"] == 2
+    assert "job_status" in r["_render"]
 
 
 def _msd_folder(root: Path, n: int = 3, v2: bool = False, meta: bool = True) -> Path:
