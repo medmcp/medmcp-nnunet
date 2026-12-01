@@ -23,11 +23,14 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 | Tool name | Description | Inputs | Outputs |
 |---|---|---|---|
 | `list_models` | Trained models and datasets in the workspace | `dataset?` | Per model: dataset, trainer, plans, configuration, input channels, labels, folds with checkpoints and validation Dice; per dataset: preprocessed configurations |
-| `predict` | Segment cases with a trained model (fold ensemble) | `images: list[list[path]]` (channels per case, in the model's order), `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_<Dataset>_seg<ending>` per case, label legend, device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
+| `predict` | Segment up to 20 cases within the call (fold ensemble); more are refused with a pointer to `start_prediction` | `images: list[list[path]]` (channels per case, in the model's order), or `input_dir` + `pattern?` (glob per channel), or `cases_table` + `path_column` / `case_column` + `path_template` + `filter?`; `skip_existing` (default true); `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<case>_<Dataset>_seg<ending>` per case, `batch` (found, skipped, to_predict, written, failed with reasons), label legend, device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
+| `start_prediction` | The same as `predict` for any number of cases, **as a background job**; returns at once | As `predict`, plus `allow_concurrent` | `job_id`, `batch` counts, output folder, `note` |
+| `job_status` | Progress of any background job (prediction, preprocessing, training), or all jobs | `job_id?` | Prediction: done / to_predict, written, skipped, failed with reasons, ETA, output folder; preprocessing: progress and, when done, the plans; training: as `training_status` |
+| `stop_job` | Stop any background job | `job_id` | Status |
 | `install_model` | Load an existing nnU-Net v2 model from elsewhere: export zip, zipped/tarred or plain results folder, single model folder, or a download folder with one model zip next to plans/notes/trainer `.py` (reported as code, never run). Inspects first; installs only with `i_trust_this_source=true` after the user confirmed the source | `model_path`, `i_trust_this_source`, `overwrite`, `dataset_name?` | Installed models (as `list_models`): input channels in order, spacing, labels, licence, notes |
 | `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path and size |
 | `create_dataset` | Validate image/label files and assemble `DatasetXXX_Name` (imagesTr / labelsTr / dataset.json) | `dataset_id`, `dataset_name`, `images: list[list[path]]`, `labels`, `channel_names`, `label_names`, `case_ids?`, `copy_mode`, `overwrite` | Dataset folder, case count, median shape/spacing, voxels per label, errors / warnings |
-| `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) | `dataset`, `configurations` (default `2d`, `3d_fullres`), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?`, `gpu_memory_target_gb?`, `clean` | Plans identifier, per configuration patch/batch size, spacing, network; elapsed time; log |
+| `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) **as a background job** | `dataset`, `configurations` (default `3d_fullres` for 3D, `2d` for 2D images), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?` (default: CPUs, capped by memory), `gpu_memory_target_gb?`, `clean` | `job_id`, configurations, processes; `job_status` gives the plans (patch/batch size, spacing, network) when done |
 | `start_training` | Start training one fold **in the background**; returns at once | `dataset`, `configuration`, `fold`, `trainer`, `plans`, `device`, `checkpoint_every` (5), `num_workers?`, `num_epochs?`, `smauglab_config?`, `pretrained_weights?`, `overwrite`, `allow_concurrent` | `job_id`, status, output folder, log |
 | `training_status` | Progress of one job, or all jobs | `job_id?` | Status, epoch / num_epochs, losses, pseudo-Dice per class, best EMA pseudo-Dice, mean epoch time, ETA, checkpoints, final validation Dice, `progress.png`, augmentation workers and `batch_transport` |
 | `stop_training` | Stop a job (checkpoints kept) | `job_id` | Status, checkpoints |
@@ -65,7 +68,8 @@ The image's `org.medmcp.stack` label declares a job runner:
 
 ```json
 "job": {"command": ["medmcp-nnunet-job", "call"],
-        "tools": ["start_training", "resume_training"],
+        "tools": ["start_training", "resume_training", "start_prediction",
+                  "plan_and_preprocess"],
         "shm_size": "16g", "watch_sec": 15}
 ```
 
@@ -94,6 +98,16 @@ Checked on a DGX Spark with the core branch `feat/stack-jobs`: a 40-epoch traini
 of 40 hippocampus cases, started from a chat, kept running for more than ten
 minutes without any tool call, through a restart of the core and a call to another
 GPU stack, and was followed and stopped from other chats.
+
+`start_prediction` and `plan_and_preprocess` use the same machinery: their job
+records (`kind: "predict"` / `"preprocess"`) live next to the trainings', and
+`job_status` / `stop_job` follow and stop them. A prediction job loads the model
+once and works through the cases, recording each written, skipped and failed case
+(with its reason) in `state.json`; its job id is derived from the call's arguments,
+so calling `start_prediction` again after a stop continues where it left off
+(finished cases are skipped). `plan_and_preprocess` sizes its worker processes from
+the CPUs and the available memory (estimated per worker from the largest training
+image after resampling), not nnU-Net's fixed 4 for `3d_fullres`.
 
 ### Without one: the two-minute limit
 

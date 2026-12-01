@@ -68,10 +68,16 @@ Tell the user, briefly, before the first tool call:
    `label_names` start with `"background"` (index = label value). Choose a
    `dataset_id` not used yet (list_models shows the used ones). If it returns
    errors, show them and ask -- nothing was written.
-3. **`plan_and_preprocess`** (keeps `verify_dataset_integrity=True`). Default
-   configurations `["2d", "3d_fullres"]`. For 3D data `3d_fullres` is the usual
-   choice; `2d` is faster and suits 2D or very anisotropic data. Takes minutes to
-   an hour or more for large datasets.
+3. **`plan_and_preprocess`** (keeps `verify_dataset_integrity=True`). It runs as
+   a background job and returns a `job_id` at once; `job_status(job_id)` shows the
+   cases preprocessed and, when done, the plans (patch/batch size, spacing per
+   configuration) -- report those and ask what to train. Default configurations:
+   only `3d_fullres` for 3D data (`2d` for 2D images). Pass
+   `configurations=["2d", "3d_fullres"]` only if a 2D model will also be trained
+   (faster; suits very anisotropic data). `num_processes` defaults to every CPU,
+   capped by the memory the largest image needs (`num_processes_note` says how
+   it was chosen); lower it only after an out-of-memory failure. Takes minutes
+   to an hour or more for large datasets.
 4. **`start_training`** with dataset, configuration, fold (and `num_epochs` if the
    user wants a short run). It returns a `job_id` at once. Repeat the note from
    the result about how long it keeps running. Only when the note says the
@@ -116,6 +122,8 @@ cluster: here the GPU is shared with the local LLM and one fold takes hours to d
 - **Re-training a fold** that already has checkpoints is refused unless
   `overwrite=True` (which discards them); usually `resume_training` is what the
   user wants.
+- **Jobs**: `job_status()` lists every background job (training, prediction,
+  preprocessing); `stop_job(job_id)` stops any of them.
 - **Changed the data?** Re-run `create_dataset` (with `overwrite=True`) and then
   `plan_and_preprocess` with `clean=True`, then train again from scratch.
 - **Augmentation workers and /dev/shm**: when the container's shared memory is
