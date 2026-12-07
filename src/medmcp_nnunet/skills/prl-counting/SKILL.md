@@ -52,7 +52,8 @@ Give a short plan first (steps, number of patients, rough time) and wait for Go.
    output_space="QSM")`. All outputs land on the magnitude grid. Then check with
    `inspect_nifti` / `describe_image` that the QSM map has the same shape, voxel size
    and affine as the magnitude. If not, stop and ask: do not resample the QSM map
-   silently. (Published pipelines used greedy rigid; ANTs rigid with mutual information
+   silently. A QSM map published in another image's space (e.g. `space-T1w`) is on
+   that image's grid: use that image as `fixed_path` instead and say so. (Published pipelines used greedy rigid; ANTs rigid with mutual information
    is the equivalent step here: say so in the methods.)
 5. **Predict.** `predict(images=[[...one list per patient, in channel_order...]],
    model_dir=... or dataset=...)`. Use the registered files and the QSM map. More than
