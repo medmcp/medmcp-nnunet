@@ -356,6 +356,20 @@ def test_channels_on_another_grid_are_refused(
         check_inputs([[a, b]], ["QSM", "T1w"], 3)
 
 
+def test_small_origin_offset_reads_as_a_difference(tmp_path: Path) -> None:
+    """0.011 mm prints the same at 4 digits, so the message states the offset and the limit."""
+    a = _img(tmp_path / "qsm.nii.gz", _vol())
+    img = sitk.GetImageFromArray(_vol())
+    img.SetOrigin((108.8, 0.0, 0.0))  # pyright: ignore[reportUnknownMemberType]
+    b = str(tmp_path / "t1w.nii.gz")
+    sitk.WriteImage(img, b)
+    ref = sitk.GetImageFromArray(_vol())
+    ref.SetOrigin((108.811, 0.0, 0.0))  # pyright: ignore[reportUnknownMemberType]
+    sitk.WriteImage(ref, a)
+    with pytest.raises(ValueError, match=r"differs by up to 0\.011 mm; allowed 0\.01 mm"):
+        check_inputs([[a, b]], ["QSM", "T1w"], 3)
+
+
 def test_predict_refuses_a_dicom_folder(dirs: NnunetDirs, tmp_path: Path) -> None:
     """A series folder as input gets the convert-to-NIfTI message."""
     make_model(dirs)

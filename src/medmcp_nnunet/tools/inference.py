@@ -99,15 +99,30 @@ def _grid_mismatch(head: dict[str, Any], first: dict[str, Any]) -> str | None:
     def differ(a: list[float], b: list[float], tol: float) -> bool:
         return len(a) != len(b) or any(abs(x - y) > tol for x, y in zip(a, b, strict=True))
 
+    def delta(a: list[float], b: list[float]) -> str:
+        # The largest difference, so a rounding-level offset never reads as "identical".
+        return f"{max(abs(x - y) for x, y in zip(a, b, strict=True)):.3g}"
+
     if head["size"] != first["size"]:
         return f"shape {head['size']} vs {first['size']}"
     if differ(head["spacing"], first["spacing"], _SPACING_TOL_MM):
-        return f"voxel spacing {fmt(head['spacing'])} mm vs {fmt(first['spacing'])} mm"
+        return (
+            f"voxel spacing {fmt(head['spacing'])} mm vs {fmt(first['spacing'])} mm "
+            f"(differs by up to {delta(head['spacing'], first['spacing'])} mm; "
+            f"allowed {_SPACING_TOL_MM} mm)"
+        )
     if differ(head["origin"], first["origin"], _ORIGIN_TOL_MM):
-        return f"origin {fmt(head['origin'])} mm vs {fmt(first['origin'])} mm"
+        return (
+            f"origin {fmt(head['origin'])} mm vs {fmt(first['origin'])} mm "
+            f"(differs by up to {delta(head['origin'], first['origin'])} mm; "
+            f"allowed {_ORIGIN_TOL_MM} mm)"
+        )
     if differ(head["direction"], first["direction"], _DIRECTION_TOL):
         return (
-            f"orientation (direction cosines) {fmt(head['direction'])} vs {fmt(first['direction'])}"
+            f"orientation (direction cosines) {fmt(head['direction'])} "
+            f"vs {fmt(first['direction'])} "
+            f"(differs by up to {delta(head['direction'], first['direction'])}; "
+            f"allowed {_DIRECTION_TOL})"
         )
     return None
 
