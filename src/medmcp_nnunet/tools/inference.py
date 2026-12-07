@@ -49,6 +49,7 @@ class PredictResult(TypedDict):
     accumulation: list[str]
     export_device: list[str]
     channel_assignment: list[dict[str, str]]
+    channel_order: list[str]
     expected_input: dict[str, Any]
     model_spacing_xyz_mm: list[float] | None
     low_resolution: bool
@@ -77,8 +78,38 @@ def _header(path: str) -> dict[str, Any] | None:
     return {
         "size": [int(n) for n in reader.GetSize()],
         "spacing": [float(v) for v in reader.GetSpacing()],
+        "origin": [float(v) for v in reader.GetOrigin()],
+        "direction": [float(v) for v in reader.GetDirection()],
         "components": int(reader.GetNumberOfComponents()),
     }
+
+
+#: Channels of one case must agree to within these (float32 header rounding only).
+_SPACING_TOL_MM = 1e-3
+_ORIGIN_TOL_MM = 1e-2
+_DIRECTION_TOL = 1e-4
+
+
+def _grid_mismatch(head: dict[str, Any], first: dict[str, Any]) -> str | None:
+    """How a channel's grid differs from channel 0's, or None when it matches."""
+
+    def fmt(values: list[float]) -> str:
+        return "[" + ", ".join(f"{v + 0.0:.4g}" for v in values) + "]"
+
+    def differ(a: list[float], b: list[float], tol: float) -> bool:
+        return len(a) != len(b) or any(abs(x - y) > tol for x, y in zip(a, b, strict=True))
+
+    if head["size"] != first["size"]:
+        return f"shape {head['size']} vs {first['size']}"
+    if differ(head["spacing"], first["spacing"], _SPACING_TOL_MM):
+        return f"voxel spacing {fmt(head['spacing'])} mm vs {fmt(first['spacing'])} mm"
+    if differ(head["origin"], first["origin"], _ORIGIN_TOL_MM):
+        return f"origin {fmt(head['origin'])} mm vs {fmt(first['origin'])} mm"
+    if differ(head["direction"], first["direction"], _DIRECTION_TOL):
+        return (
+            f"orientation (direction cosines) {fmt(head['direction'])} vs {fmt(first['direction'])}"
+        )
+    return None
 
 
 def _input_fov_mm(path: str) -> list[float] | None:
@@ -119,12 +150,14 @@ def case_problem(case: list[str], channels: list[str], model_dims: int | None) -
                 "image); the model expects one grey value per voxel."
             )
         first = heads[0]
-        if ch and first is not None and head["size"] != first["size"]:
+        mismatch = _grid_mismatch(head, first) if ch and first is not None else None
+        if mismatch:
             return (
-                f"channel {ch} ({channels[ch]!r}, {name}) has shape {head['size']} but "
-                f"channel 0 ({channels[0]!r}) has {first['size']}. All channels of a case "
-                "must share one voxel grid: register/resample them onto the first channel "
-                "first."
+                f"channel {ch} ({channels[ch]!r}, {name}) is not on the voxel grid of "
+                f"channel 0 ({channels[0]!r}, {Path(case[0]).name}): {mismatch}. All "
+                "channels of a case must share one voxel grid (same shape, spacing, origin "
+                "and orientation); nnU-Net would stack the arrays voxel by voxel and not "
+                "resample them. Register/resample them onto the first channel first."
             )
     return None
 
@@ -533,17 +566,22 @@ def predict(
       ``case_column`` + ``path_template`` (``"/data/{case}/image.nii.gz"``; any
       ``{column}`` works), and an optional ``filter`` (``"split=test"``).
 
-    Channels go in the order the model was trained with (its ``channel_names``;
-    list_models shows them): the model cannot tell image types apart, so a wrong
-    order gives a wrong segmentation without any error. The result repeats which
-    file was used as which channel (``channel_assignment``) and warns when file
-    names contradict it. The segmentation is written as
+    Channels go in the order the model was trained with (its ``channel_names`` from
+    dataset.json; list_models shows them): the first file is channel ``_0000``, the
+    second ``_0001``, and so on. The model cannot tell image types apart, so a wrong
+    order gives a wrong segmentation without any error. The result repeats the order
+    (``channel_order``) and which file was used as which channel
+    (``channel_assignment``), and warns when file names contradict it. All channel
+    files of a case must be on one voxel grid (same shape, spacing, origin and
+    orientation, e.g. all registered to the first channel); otherwise the case is
+    refused, nothing is resampled. The segmentation is written as
     ``<output_dir>/<case>_<Dataset>_seg<ending>`` (case = first-channel file stem,
     or the case id from the pattern/table) in the input's geometry. With several
     folds the softmax outputs are averaged (ensemble).
 
     Cases whose output already exists are skipped (``skip_existing``). A case that
-    cannot run (missing file, wrong channel count, NaN values) is listed with its
+    cannot run (missing file, wrong channel count, channels on different voxel grids,
+    NaN values) is listed with its
     reason and the others still run; a single such case raises instead. More than
     20 cases to predict are refused here: run them with start_prediction (same
     arguments), which works through them in a background job.
@@ -740,6 +778,7 @@ def predict(
         "accumulation": accumulation,
         "export_device": [str(e) for e in result.get("export_device", [])],
         "channel_assignment": assignment,
+        "channel_order": [f"_{i:04d}: {name}" for i, name in enumerate(channels)],
         "expected_input": expected,
         "model_spacing_xyz_mm": spacing,
         "low_resolution": low_res,
@@ -751,8 +790,9 @@ def predict(
             "with its working resolution (model_spacing_xyz_mm; say 'low-resolution' if "
             "low_resolution), the device and predict_sec. Show the label legend (labels: "
             f"name -> value).{batch_rule}{cpu_note}{caveat_rule}\n"
-            "State which image was used as which input channel (channel_assignment; for many "
-            f"cases, the first one and the rule), so the user can see a mix-up.{warn_rule}\n"
+            "State the model's channel order from its dataset.json (channel_order) and which "
+            "image was used as which input channel (channel_assignment; for many cases, the "
+            f"first one and the rule), so the user can see a mix-up.{warn_rule}\n"
             "NEXT ACTION: offer to open a segmentation over its input in the viewer. The "
             "tool already verified the files exist; do not recheck."
         ),

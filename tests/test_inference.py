@@ -135,6 +135,7 @@ def test_predict_reports_channel_assignment_and_name_mismatch(
         ok = predict([[t1, fl]], dataset=4, nnunet_dir=dirs.root)
         swapped = predict([[fl, t1]], dataset="4", nnunet_dir=dirs.root)
     assert ok["channel_assignment"] == [{"T1": t1, "FLAIR": fl}]
+    assert ok["channel_order"] == ["_0000: T1", "_0001: FLAIR"]
     assert ok["warnings"] == []
     assert len(swapped["warnings"]) == 2 and "suggests 'FLAIR'" in swapped["warnings"][0]
     assert "confirm the inputs" in swapped["_render"]

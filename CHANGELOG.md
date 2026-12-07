@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `predict` refuses a case whose channel files differ from the first channel in voxel spacing, origin or orientation (not only shape), naming the channel and the difference, and lists the model's channel order (`channel_order`, `_0000: QSM`, ...). Before, a spacing mismatch failed inside nnU-Net with an empty error and a shifted or flipped channel was silently stacked voxel by voxel.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

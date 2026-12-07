@@ -330,6 +330,32 @@ def test_check_inputs_refuses_4d_2d_and_mismatched_channels(tmp_path: Path) -> N
     check_inputs([[a, a]], ["T1", "FLAIR"], 3)
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "what"),
+    [
+        ({"spacing": (1.2, 1.0, 1.0)}, "voxel spacing"),
+        ({"origin": (5.0, 0.0, 0.0)}, "origin"),
+        ({"direction": (-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)}, "orientation"),
+    ],
+)
+def test_channels_on_another_grid_are_refused(
+    tmp_path: Path, kwargs: dict[str, tuple[float, ...]], what: str
+) -> None:
+    """Same shape is not enough: spacing, origin and orientation must match channel 0."""
+    a = _img(tmp_path / "qsm.nii.gz", _vol())
+    img = sitk.GetImageFromArray(_vol())
+    if "spacing" in kwargs:
+        img.SetSpacing(kwargs["spacing"])  # pyright: ignore[reportUnknownMemberType]
+    if "origin" in kwargs:
+        img.SetOrigin(kwargs["origin"])  # pyright: ignore[reportUnknownMemberType]
+    if "direction" in kwargs:
+        img.SetDirection(kwargs["direction"])  # pyright: ignore[reportUnknownMemberType]
+    b = str(tmp_path / "t1w.nii.gz")
+    sitk.WriteImage(img, b)
+    with pytest.raises(ValueError, match=f"channel 1 \\('T1w', t1w.nii.gz\\).*{what}"):
+        check_inputs([[a, b]], ["QSM", "T1w"], 3)
+
+
 def test_predict_refuses_a_dicom_folder(dirs: NnunetDirs, tmp_path: Path) -> None:
     """A series folder as input gets the convert-to-NIfTI message."""
     make_model(dirs)

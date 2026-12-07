@@ -77,7 +77,10 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    `images=[["/ws/sub1_T1.nii.gz", "/ws/sub1_FLAIR.nii.gz"], ...]`. If the user has
    only some of the modalities, stop and say so: nnU-Net cannot run with a missing
    channel and silently substituting another contrast gives garbage. Files do not
-   need nnU-Net's `_0000` naming; the tool handles it.
+   need nnU-Net's `_0000` naming; the tool handles it (first file = `_0000`).
+   All files of a case must lie on one voxel grid (same shape, spacing, origin,
+   orientation): register the other contrasts to the first channel's image
+   before predict; the tool refuses mismatches and never resamples.
    **Many cases: never write a script to build the list.** Name the batch instead:
    - a folder: `input_dir` + `pattern` (relative glob; one per channel, in the
      model's order): `"*.nii.gz"`, `"*/image.nii.gz"` (one folder per case; the
@@ -118,7 +121,7 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    "no lesions found" is a result). If medmcp-tptbox is not installed, say that
    volumes need it.
 5. **Report** per the tool's `_render`: say which file was used as which input
-   channel (`channel_assignment`) and show any `warnings` -- the model cannot
+   channel (`channel_order`, `channel_assignment`) and show any `warnings` -- the model cannot
    tell a T1 from a FLAIR, so a mix-up gives a wrong segmentation without an
    error, and the user is the only check. Name the model's resolution
    (`model_spacing_xyz_mm`) and relay every entry of `caveats`: a
@@ -143,7 +146,7 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
   CT channel). Show the warning; the segmentation is then probably meaningless.
 - **Refused inputs**: a DICOM folder (convert to NIfTI first), a 4D file (split it
   into one file per channel), a 2D image for a 3D model, channels of one case on
-  different voxel grids, and images with NaN values. Relay the message; it says what
+  different voxel grids (shape, spacing, origin or orientation), and images with NaN values. Relay the message; it says what
   to change.
 - **Several cases at once** go in one call (`images`, `input_dir` or
   `cases_table`), never one call per case and never a script. The model also
