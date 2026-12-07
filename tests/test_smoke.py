@@ -100,7 +100,7 @@ def test_skills_have_matching_names() -> None:
 
     root = Path(str(server_config()["skills_path"]))
     dirs = sorted(p for p in root.iterdir() if p.is_dir())
-    assert [d.name for d in dirs] == ["nnunet-inference", "nnunet-training"]
+    assert [d.name for d in dirs] == ["nnunet-inference", "nnunet-training", "prl-counting"]
     for d in dirs:
         text = (d / "SKILL.md").read_text()
         assert text.startswith("---\n")

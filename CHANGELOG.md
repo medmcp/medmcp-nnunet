@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Skill `prl-counting`: counts paramagnetic rim lesions with a provided nnU-Net model, from series selection and registration into QSM space through channel order, predict, one row per patient and QC to the rater's review of each candidate. Before, the assistant had no workflow for multi-channel QSM models.
+
 ### Fixed
 
 - `predict` refuses a case whose channel files differ from the first channel in voxel spacing, origin or orientation (not only shape), naming the channel and the difference, and lists the model's channel order (`channel_order`, `_0000: QSM`, ...). Before, a spacing mismatch failed inside nnU-Net with an empty error and a shifted or flipped channel was silently stacked voxel by voxel.
