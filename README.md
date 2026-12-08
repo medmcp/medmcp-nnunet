@@ -326,7 +326,6 @@ Skills are SKILL.md files the agent loads on demand. They are bundled under
 | Skill name | Description |
 |---|---|
 | `nnunet-inference` | Find a model, match input channels to the model's `channel_names`, run `predict`, share models via export/install; domain-match caveats. |
-| `prl-counting` | Count paramagnetic rim lesions with a provided nnU-Net model: series selection (multi-echo GRE, QSM map, SWI, T1w, FLAIR), skull strip, rigid registration into QSM space, channel order from the model, predict, one row per patient with count and PRL >= 1, QC, and the rater's review of every candidate. No QSM reconstruction. |
 | `nnunet-training` | Expectations first (time per fold, 5 folds vs one, GPU memory, the session limit), then create_dataset → plan_and_preprocess → start_training → training_status, stop/resume. |
 
 ---
