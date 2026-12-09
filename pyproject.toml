@@ -59,7 +59,7 @@ dependencies = [
 # torch 2.7.1.
 smauglab = [
     "smauglab>=2.0,<2.1",
-    "torchvision==0.22.1",
+    "torchvision==0.29.2",
 ]
 
 [project.scripts]
