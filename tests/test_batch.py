@@ -121,12 +121,16 @@ def test_table_path_columns_in_channel_order(tmp_path: Path) -> None:
 def test_predict_folder_skips_existing_and_reports_failures(
     dirs: NnunetDirs, tmp_path: Path
 ) -> None:
-    """Existing outputs are skipped; a case that fails is listed and the rest are written."""
+    """Existing outputs are skipped; a case that fails is listed and the rest are written.
+
+    All cases' files are called image.nii.gz, so in one named folder they are named
+    by case id.
+    """
     mdir = make_model(dirs)
     for c in ("c1", "c2", "c3"):
         _touch(tmp_path / "in" / c / "image.nii.gz")
     out = tmp_path / "out"
-    _touch(out / "c1_Dataset004_Hippocampus_seg.nii.gz")
+    _touch(out / "c1_desc-nnunet004_dseg.nii.gz")
     calls: list[dict[str, Any]] = []
     with patch(_RUNNER, side_effect=_fake_runner(calls, fail={1})):
         r = predict(
@@ -137,7 +141,9 @@ def test_predict_folder_skips_existing_and_reports_failures(
     b = r["batch"]
     assert (b["found"], b["skipped"], b["to_predict"], b["written"], b["failed"]) == (3, 1, 2, 1, 1)
     assert b["failed_cases"] == [{"case": "c3", "reason": "image.nii.gz contains NaN"}]
-    assert r["outputs"] == [str(out / "c2_Dataset004_Hippocampus_seg.nii.gz")]
+    assert r["outputs"] == [str(out / "c2_desc-nnunet004_dseg.nii.gz")]
+    assert r["sidecars"] == [str(out / "c2_desc-nnunet004_dseg.json")]
+    assert r["label_tables"] == [str(out / "c2_desc-nnunet004_dseg.tsv")]
     assert "skipped" in r["_render"]
 
 

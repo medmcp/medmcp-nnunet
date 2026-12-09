@@ -49,7 +49,7 @@ def test_predict_two_channel_model(dirs: NnunetDirs, tmp_path: Path) -> None:
     (req,) = calls
     assert req["cases"] == [[t1, fl]]
     assert req["folds"] == ["0", "1"]
-    assert r["outputs"] == [str(tmp_path / "s1_T1_Dataset004_Hippocampus_seg.nii.gz")]
+    assert r["outputs"] == [str(tmp_path / "s1_T1_desc-nnunet004_dseg.nii.gz")]
     assert r["device"] == "cuda"
     assert r["labels"]["posterior"] == 2
 

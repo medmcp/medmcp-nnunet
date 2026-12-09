@@ -31,7 +31,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, NotRequired, TypedDict
 
-from medmcp_nnunet.tools import _jobs
+from medmcp_nnunet import _outputs
+from medmcp_nnunet.tools import _jobs, _naming
 from medmcp_nnunet.tools._paths import (
     DATASET_RE,
     NnunetDirs,
@@ -48,6 +49,7 @@ class ExportResult(TypedDict):
     """Result of export_model."""
 
     zip_path: str
+    sidecar_path: str
     size_mb: float
     model_dir: str
     folds: list[str]
@@ -413,7 +415,8 @@ def list_models(dataset: str | int | None = None, nnunet_dir: Path | None = None
 
     Args:
         dataset: Restrict to one dataset (id or full name).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``models`` (list of model summaries), ``datasets`` (raw/preprocessed state),
@@ -496,12 +499,16 @@ def export_model(
         trainer: Trainer class name (default ``"nnUNetTrainer"``).
         plans: Plans identifier (default ``"nnUNetPlans"``).
         folds: Folds to include (default: every finished fold).
-        output_path: Zip file to write (default ``<nnunet_dir>/exports/<model>.zip``).
+        output_path: A zip file the user named, used as is. Default
+            ``results/medmcp/nnunet/<Dataset>__<trainer>__<plans>__<cfg>.zip``
+            (``<nnunet_dir>/exports/`` when there is no workspace).
         include_best_checkpoint: Also include checkpoint_best.pth.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
-        ``ExportResult`` with the zip path and size.
+        ``ExportResult`` with the zip path, its ``.json`` sidecar (model, folds,
+        checkpoints) and size.
     """
     dirs = resolve_dirs(nnunet_dir)
     dirs.ensure()
@@ -521,12 +528,7 @@ def export_model(
         for need in ("checkpoint_final.pth", "progress.png", "validation/summary.json"):
             if not (fdir / need).is_file():
                 raise FileNotFoundError(f"{fdir / need} missing; fold {f} is not finished.")
-    out = (
-        Path(output_path)
-        if output_path is not None
-        else dirs.exports / f"{info['dataset']}__{path.name}.zip"
-    )
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out = _naming.result_file(f"{info['dataset']}__{path.name}", ".zip", output_path, dirs.exports)
     checkpoints = ["checkpoint_final.pth"] + (
         ["checkpoint_best.pth"] if include_best_checkpoint else []
     )
@@ -544,8 +546,23 @@ def export_model(
         },
         env=dirs.env(),
     )
+    sidecar = _outputs.write_sidecar(
+        out,
+        stack=_naming.STACK,
+        tool="export_model",
+        sources=[path],
+        parameters={
+            "dataset": info["dataset"],
+            "configuration": info["configuration"],
+            "trainer": info["trainer"],
+            "plans": info["plans"],
+            "folds": chosen,
+            "checkpoints": checkpoints,
+        },
+    )
     return {
         "zip_path": str(out),
+        "sidecar_path": str(sidecar),
         "size_mb": round(out.stat().st_size / 2**20, 1),
         "model_dir": str(path),
         "folds": chosen,
@@ -1040,7 +1057,8 @@ def install_model(
         overwrite: Replace model folders that already exist.
         dataset_name: ``DatasetXXX_Name`` to install under; only needed when the
             model does not say (the error asks for it).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``InstallResult`` listing the installed models (as list_models describes them).

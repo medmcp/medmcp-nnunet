@@ -22,6 +22,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, TypedDict
 
+from medmcp_nnunet import _outputs
+from medmcp_nnunet.tools import _naming
 from medmcp_nnunet.tools._paths import find_dataset_name, resolve_dirs
 
 JsonDict = dict[str, Any]
@@ -35,6 +37,7 @@ class TrainingPackageResult(TypedDict):
     """Result of export_training_package."""
 
     package_path: str
+    sidecar_path: str
     size_mb: float
     dataset: str
     num_cases: int
@@ -193,15 +196,17 @@ def export_training_package(
         plans: Plans identifier (default ``"nnUNetPlans"``).
         include_preprocessed: Also pack the preprocessed arrays (larger; saves the
             preprocessing step there). Default: raw data only.
-        output_path: The ``.tar`` to write (default
-            ``<nnunet_dir>/exports/<Dataset>__training.tar``).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        output_path: A ``.tar`` the user named, used as is. Default
+            ``results/medmcp/nnunet/<Dataset>__training.tar`` (``<nnunet_dir>/exports/``
+            when there is no workspace).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
             When the user points at a folder with ``raw/``, ``preprocessed/`` and
             ``results/`` (an earlier training), pass that folder here.
 
     Returns:
-        ``TrainingPackageResult`` with the package path, size, what it trains and
-        the commands to run.
+        ``TrainingPackageResult`` with the package path, its ``.json`` sidecar,
+        size, what it trains and the commands to run.
 
     Raises:
         FileNotFoundError: the dataset or its plans are missing.
@@ -252,8 +257,7 @@ def export_training_package(
         "medmcp_nnunet_version": _version("medmcp-nnunet"),
         "created": time.strftime("%Y-%m-%d %H:%M %Z"),
     }
-    out = Path(output_path) if output_path is not None else dirs.exports / f"{name}__training.tar"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out = _naming.result_file(f"{name}__training", ".tar", output_path, dirs.exports)
     top = f"{name}_training"
     tmp = out.with_name(out.name + ".partial")
     # Uncompressed tar: NIfTI and nnU-Net's arrays are compressed already.
@@ -274,6 +278,17 @@ def export_training_package(
         for fname, text in _scripts(manifest).items():
             _add_text(tar, f"{top}/{fname}", text, 0o755)
     tmp.replace(out)
+    sidecar = _outputs.write_sidecar(
+        out,
+        stack=_naming.STACK,
+        tool="export_training_package",
+        sources=[raw, plans_file],
+        parameters={
+            k: manifest[k]
+            for k in ("dataset", "num_cases", "configuration", "plans", "trainer", "folds")
+        }
+        | {"include_preprocessed": include_preprocessed},
+    )
     did = manifest["dataset_id"]
     commands = [
         f"tar xf {out.name} && cd {top} && source env.sh",
@@ -298,6 +313,7 @@ def export_training_package(
         split_note = "The cross-validation split is the one MedMCP uses."
     return {
         "package_path": str(out),
+        "sidecar_path": str(sidecar),
         "size_mb": round(out.stat().st_size / 2**20, 1),
         "dataset": name,
         "num_cases": manifest["num_cases"],

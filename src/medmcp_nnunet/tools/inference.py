@@ -3,11 +3,13 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from medmcp_nnunet.tools import _batch, _jobs, _worker, background
+from medmcp_nnunet import _outputs
+from medmcp_nnunet.tools import _batch, _jobs, _naming, _worker, background
 from medmcp_nnunet.tools._paths import NnunetDirs, check_input_file, image_stem, resolve_dirs
 from medmcp_nnunet.tools.models import describe_model, require_trusted, resolve_model_dir
 
@@ -33,6 +35,9 @@ class PredictResult(TypedDict):
     """Result of predict."""
 
     outputs: list[str]
+    sidecars: list[str]
+    label_tables: list[str]
+    probabilities: list[str]
     inputs: list[list[str]]
     batch: BatchCounts
     model_dir: str
@@ -316,12 +321,15 @@ class _Batch:
     info: dict[str, Any]
     channels: list[str]
     folds: list[str]
-    out_dir: Path
+    named_dir: Path | None  # the output_dir the user named
+    location: str  # where the segmentations go, for the result
     ending: str
     source: str
     found: int
     todo: list[_batch.Case]
     outputs: list[str]  # per todo case, without the file ending
+    prob_outputs: list[str]  # per todo case: the probabilities' name, without ending
+    labels: dict[int, str]
     skipped: list[dict[str, str]]
     failed: list[dict[str, str]]
     spec: dict[str, Any]
@@ -417,15 +425,10 @@ def _resolve_batch(
     patch: object = info["expected_input"].get("patch_size")
     model_dims = len(cast("list[object]", patch)) if isinstance(patch, list) else None
 
-    if output_dir is not None:
-        out_dir = Path(output_dir).expanduser().resolve()
-    elif images:
-        first = images[0]
-        out_dir = Path(first if isinstance(first, str) else first[0]).resolve().parent
-    elif dirs is not None:
-        out_dir = dirs.root / "predictions" / dataset_name
-    else:
-        out_dir = mdir.parent.parent.parent / "predictions" / dataset_name
+    named_dir = Path(output_dir).expanduser().resolve() if output_dir is not None else None
+    desc = _naming.method_desc(
+        dataset_name, str(info["configuration"]), str(info["trainer"]), str(info["plans"])
+    )
 
     found = _batch.Found()
     if images:
@@ -445,7 +448,7 @@ def _resolve_batch(
                 continue
             found.cases.append(_batch.Case(cid, resolved))
     elif input_dir is not None:
-        found = _batch.from_folder(input_dir, pattern, channels, exclude=out_dir)
+        found = _batch.from_folder(input_dir, pattern, channels, exclude=named_dir)
     else:
         assert cases_table is not None
         found = _batch.from_table(
@@ -464,10 +467,7 @@ def _resolve_batch(
     failed: list[dict[str, str]] = []
     for problem in found.problems:
         refuse_or_record(problem["case"], problem["reason"])
-    todo: list[_batch.Case] = []
-    outputs: list[str] = []
-    skipped: list[dict[str, str]] = []
-    seen: dict[str, str] = {}
+    valid: list[_batch.Case] = []
     for case in found.cases:
         try:
             for f in case.files:
@@ -479,7 +479,14 @@ def _resolve_batch(
         if problem:
             refuse_or_record(case.case_id, problem)
             continue
-        out = str(out_dir / f"{case.case_id}_{dataset_name}_seg")
+        valid.append(case)
+    bases = output_bases(valid, named_dir, desc)
+    todo: list[_batch.Case] = []
+    outputs: list[str] = []
+    prob_outputs: list[str] = []
+    skipped: list[dict[str, str]] = []
+    seen: dict[str, str] = {}
+    for case, (out, prob) in zip(valid, bases, strict=True):
         if out in seen:
             raise ValueError(
                 f"Cases {seen[out]!r} and {case.files[0]!r} would both be written to "
@@ -491,11 +498,12 @@ def _resolve_batch(
             continue
         todo.append(case)
         outputs.append(out)
+        prob_outputs.append(prob)
     spec: dict[str, Any] = {
         "model_dir": str(mdir),
         "folds": use_folds,
         "checkpoint": checkpoint,
-        "output_dir": str(out_dir),
+        "output_dir": str(named_dir) if named_dir is not None else None,
         "images": [[c] if isinstance(c, str) else list(c) for c in images] if images else None,
         "input_dir": str(Path(input_dir).expanduser().resolve()) if input_dir else None,
         "pattern": pattern,
@@ -511,16 +519,73 @@ def _resolve_batch(
         info=info,
         channels=channels,
         folds=use_folds,
-        out_dir=out_dir,
+        named_dir=named_dir,
+        location=output_location(named_dir, [b for b, _ in bases]),
         ending=ending,
         source=found.source,
         found=total,
         todo=todo,
         outputs=outputs,
+        prob_outputs=prob_outputs,
+        labels=_naming.model_labels(mdir),
         skipped=skipped,
         failed=failed,
         spec=spec,
     )
+
+
+def output_bases(
+    cases: list[_batch.Case], named_dir: Path | None, desc: str
+) -> list[tuple[str, str]]:
+    """Per case, its segmentation's and probabilities' paths without the file ending.
+
+    ``<stem>_desc-<desc>_dseg`` / ``_probseg``, stem = the first channel file's, in
+    *named_dir* or beside that file. Where two cases would get one name in one
+    folder (``*/image.nii.gz`` into a named ``output_dir``), the case id is the stem.
+    """
+
+    def base(source: str | Path, folder: Path, suffix: str) -> str:
+        return str(folder / _outputs.derived_name(source, desc=desc, suffix=suffix, ext=""))
+
+    folders = [_naming.derived_folder(c.files[0], named_dir) for c in cases]
+    segs = [base(c.files[0], f, "dseg") for c, f in zip(cases, folders, strict=True)]
+    clashes = Counter(segs)
+    out: list[tuple[str, str]] = []
+    for case, folder, seg in zip(cases, folders, segs, strict=True):
+        source: str | Path = (
+            case.files[0] if clashes[seg] == 1 else folder / f"{case.case_id}.nii.gz"
+        )
+        out.append((base(source, folder, "dseg"), base(source, folder, "probseg")))
+    return out
+
+
+def output_location(named_dir: Path | None, outputs: list[str]) -> str:
+    """Where a batch's segmentations go, in one string: a folder, or 'beside each input'."""
+    if named_dir is not None:
+        return str(named_dir)
+    folders = {str(Path(o).parent) for o in outputs}
+    if len(folders) == 1:
+        return folders.pop()
+    return "beside each input image" + (f" ({len(folders)} folders)" if folders else "")
+
+
+def provenance_parameters(
+    batch: _Batch, checkpoint: str, use_mirroring: bool, tile_step_size: float
+) -> dict[str, Any]:
+    """The settings that shaped a prediction, for its sidecar."""
+    info = batch.info
+    return {
+        "model_dir": str(batch.mdir),
+        "dataset": str(info["dataset"]),
+        "configuration": str(info["configuration"]),
+        "trainer": str(info["trainer"]),
+        "plans": str(info["plans"]),
+        "folds": batch.folds,
+        "checkpoint": checkpoint,
+        "channel_order": batch.channels,
+        "use_mirroring": use_mirroring,
+        "tile_step_size": tile_step_size,
+    }
 
 
 def _counts(batch: _Batch, written: int, failed: list[dict[str, str]]) -> BatchCounts:
@@ -531,7 +596,7 @@ def _counts(batch: _Batch, written: int, failed: list[dict[str, str]]) -> BatchC
         "written": written,
         "failed": len(failed),
         "source": batch.source,
-        "output_dir": str(batch.out_dir),
+        "output_dir": batch.location,
         "skipped_cases": batch.skipped[:_LIST_MAX],
         "failed_cases": failed[:_LIST_MAX],
     }
@@ -589,10 +654,13 @@ def predict(
     (``channel_assignment``), and warns when file names contradict it. All channel
     files of a case must be on one voxel grid (same shape, spacing, origin and
     orientation, e.g. all registered to the first channel); otherwise the case is
-    refused, nothing is resampled. The segmentation is written as
-    ``<output_dir>/<case>_<Dataset>_seg<ending>`` (case = first-channel file stem,
-    or the case id from the pattern/table) in the input's geometry. With several
-    folds the softmax outputs are averaged (ensemble).
+    refused, nothing is resampled. The segmentation (a label map in the input's
+    geometry) is written beside the case's first channel file as
+    ``<stem>_desc-nnunet<id>_dseg<ending>`` (``FLAIR_desc-nnunet004_dseg.nii.gz``;
+    the configuration, plans or trainer follow the id when they are not nnU-Net's
+    defaults: ``nnunet004lowres``), with ``<...>_dseg.tsv`` naming its labels and a
+    ``.json`` sidecar (model, folds, checkpoint, input files). With several folds the
+    softmax outputs are averaged (ensemble).
 
     Cases whose output already exists are skipped (``skip_existing``). A case that
     cannot run (missing file, wrong channel count, channels on different voxel grids,
@@ -620,13 +688,15 @@ def predict(
         checkpoint: Which checkpoint to load (default the final one;
             ``checkpoint_best.pth`` / ``checkpoint_latest.pth`` work for unfinished
             trainings).
-        output_dir: Where to write the segmentations. Default: next to the first
-            image for ``images``, else ``<nnunet_dir>/predictions/<Dataset>``.
+        output_dir: A folder the user asked for, used as is (the files keep their
+            names; cases that would share a name there are named by case id).
+            Leave empty to write each segmentation beside its input image.
         device: ``"auto"`` (cuda > mps > cpu), or force ``"cuda"`` / ``"mps"`` / ``"cpu"``.
         use_mirroring: Test-time mirroring (nnU-Net default; ~2-8x slower, slightly
             better). Turn off for speed.
         tile_step_size: Sliding-window overlap step (0.5 default; larger is faster).
-        save_probabilities: Also write softmax probabilities (``.npz``).
+        save_probabilities: Also write softmax probabilities beside the segmentation
+            (``<stem>_desc-nnunet<id>_probseg.npz`` + ``.pkl``, with a sidecar).
         input_dir: A folder of cases (instead of ``images``).
         pattern: Glob(s) relative to ``input_dir``, one per channel in the model's order.
         cases_table: A CSV/TSV listing the cases (instead of ``images``). Relative
@@ -638,12 +708,14 @@ def predict(
             ``"/data/{case}/image.nii.gz"``.
         filter: Keep only matching rows: ``"split=test"``, ``"split=test,site!=B"``
             or ``{"split": "test"}``.
-        skip_existing: Skip cases whose segmentation is already in ``output_dir``
-            (default). False predicts them again and overwrites.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        skip_existing: Skip cases whose segmentation already exists (default).
+            False predicts them again and overwrites.
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
-        ``PredictResult`` with the output paths, ``batch`` (found, skipped,
+        ``PredictResult`` with the output paths (``outputs``, ``sidecars``,
+        ``label_tables``, ``probabilities``), ``batch`` (found, skipped,
         to_predict, written, failed with a reason per case), the model used and
         timings, the model's working resolution (``model_spacing_xyz_mm``,
         ``low_resolution``) and ``caveats``.
@@ -678,8 +750,8 @@ def predict(
             f"{len(batch.todo)} cases to predict ({batch.found} found in {batch.source}, "
             f"{len(batch.skipped)} already done, {len(batch.failed)} cannot run): more than "
             f"{SYNC_MAX_CASES} do not fit in one tool call. Call start_prediction with the "
-            "same arguments: it predicts them in a background job, writing to "
-            f"{batch.out_dir}, and job_status(job_id) reports progress."
+            "same arguments: it predicts them in a background job, writing "
+            f"{batch.location}, and job_status(job_id) reports progress."
         )
     info = batch.info
     channels = batch.channels
@@ -689,8 +761,10 @@ def predict(
     failed = list(batch.failed)
     written: list[str] = []
     ran: list[list[str]] = []
+    recorded: list[dict[str, str | None]] = []
     if cases:
-        batch.out_dir.mkdir(parents=True, exist_ok=True)
+        for out in batch.outputs:
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
         # While a training or prediction job runs, let the worker exit after this call
         # so it does not keep GPU memory the job needs.
         gpu_job = dirs is not None and bool(_jobs.active_jobs(dirs, kinds=_jobs.GPU_KINDS))
@@ -702,6 +776,7 @@ def predict(
                     "checkpoint": checkpoint,
                     "cases": cases,
                     "outputs": batch.outputs,
+                    "prob_outputs": batch.prob_outputs,
                     "device": device,
                     "use_mirroring": use_mirroring,
                     "tile_step_size": tile_step_size,
@@ -719,14 +794,31 @@ def predict(
             raise
         written = list(result.get("outputs", []))
         bad = {int(f["index"]): str(f["error"]) for f in result.get("failed", [])}
+        ok: list[int] = []
         for i, case in enumerate(batch.todo):
             if i in bad:
                 failed.append({"case": case.case_id, "reason": bad[i]})
             else:
                 ran.append(case.files)
+                ok.append(i)
         if len(written) != len(cases) - len(bad):
             raise RuntimeError(
                 f"nnU-Net wrote {len(written)} of {len(cases) - len(bad)} segmentations"
+            )
+        params = {
+            **provenance_parameters(batch, checkpoint, use_mirroring, tile_step_size),
+            "device": str(result.get("device", device)),
+        }
+        for i, seg in zip(ok, written, strict=True):
+            recorded.append(
+                _naming.record_prediction(
+                    seg,
+                    sources=batch.todo[i].files,
+                    tool="predict",
+                    parameters=params,
+                    labels=batch.labels,
+                    probabilities=batch.prob_outputs[i] if save_probabilities else None,
+                )
             )
     resolved_device = str(result.get("device", device)) if cases else "not run"
     accumulation = [str(a) for a in result.get("accumulation", [])]
@@ -777,6 +869,9 @@ def predict(
     )
     return {
         "outputs": written,
+        "sidecars": [str(r["sidecar"]) for r in recorded],
+        "label_tables": [str(r["label_table"]) for r in recorded if r["label_table"]],
+        "probabilities": [str(r["probabilities"]) for r in recorded if r["probabilities"]],
         "inputs": ran,
         "batch": counts,
         "model_dir": str(batch.mdir),
@@ -800,8 +895,9 @@ def predict(
         "warnings": warnings,
         "caveats": caveats,
         "_render": (
-            "DISPLAY RULES:\nReport the output folder and each output path (for more than 5, "
-            "the folder and the count), the model (dataset, configuration, folds, checkpoint) "
+            "DISPLAY RULES:\nReport each output path (for more than 5, batch.output_dir and "
+            "the count); each has a .json sidecar and a _dseg.tsv label table beside it. "
+            "Report the model (dataset, configuration, folds, checkpoint) "
             "with its working resolution (model_spacing_xyz_mm; say 'low-resolution' if "
             "low_resolution), the device and predict_sec. Show the label legend (labels: "
             f"name -> value).{batch_rule}{cpu_note}{caveat_rule}\n"
@@ -825,6 +921,7 @@ class StartPredictionResult(TypedDict):
     dataset: str
     model_dir: str
     output_dir: str
+    output_files: list[str]
     batch: BatchCounts
     log: str | None
     error: str | None
@@ -915,9 +1012,15 @@ def prepare_start_prediction(
         "skip_existing": skip_existing,
         "file_ending": batch.ending,
         "cases": [
-            {"case_id": c.case_id, "files": c.files, "output": o}
-            for c, o in zip(batch.todo, batch.outputs, strict=True)
+            {"case_id": c.case_id, "files": c.files, "output": o, "prob_output": p}
+            for c, o, p in zip(batch.todo, batch.outputs, batch.prob_outputs, strict=True)
         ],
+        # What run_batch writes beside each segmentation (sidecar, label table).
+        "provenance": {
+            "tool": "start_prediction",
+            "parameters": provenance_parameters(batch, checkpoint, use_mirroring, tile_step_size),
+            "labels": {str(k): v for k, v in batch.labels.items()},
+        },
     }
     counts = _counts(batch, 0, batch.failed)
     return {
@@ -927,10 +1030,12 @@ def prepare_start_prediction(
         "request": request,
         "batch": counts,
         "dataset": dataset_name,
+        # The first segmentations the job will write (each with sidecar and label table).
+        "output_files": [o + batch.ending for o in batch.outputs][:_LIST_MAX],
         "state": {
             "dataset": dataset_name,
             "model_dir": str(batch.mdir),
-            "output_dir": str(batch.out_dir),
+            "output_dir": batch.location,
             "source": batch.source,
             "found": batch.found,
             "skipped_before_start": len(batch.skipped),
@@ -973,9 +1078,9 @@ def start_prediction(
     longer than a few minutes. The cases are checked and counted now (found,
     skipped because the output exists, cannot run, to predict); the job loads the
     model once and works through them one by one. A case that fails is recorded
-    with its reason and the rest go on. Segmentations go to ``output_dir``
-    (default ``<nnunet_dir>/predictions/<Dataset>``) as
-    ``<case>_<Dataset>_seg<ending>``.
+    with its reason and the rest go on. Each segmentation goes beside its case's
+    first channel file as ``<stem>_desc-nnunet<id>_dseg<ending>`` with its label
+    table and sidecar, as in predict (or into ``output_dir`` when given).
 
     Follow it with job_status(job_id), stop it with stop_job(job_id). Calling
     start_prediction again with the same arguments after a stop or interruption
@@ -990,8 +1095,7 @@ def start_prediction(
         plans: As predict.
         folds: As predict.
         checkpoint: As predict.
-        output_dir: As predict (default ``<nnunet_dir>/predictions/<Dataset>``,
-            or next to the first image for ``images``).
+        output_dir: As predict (default: beside each input image).
         device: As predict.
         use_mirroring: As predict.
         tile_step_size: As predict.
@@ -1006,11 +1110,14 @@ def start_prediction(
         skip_existing: As predict.
         allow_concurrent: Start even while a training or another prediction job
             runs (they share the GPU and slow each other down).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
-        ``StartPredictionResult``: ``job_id``, status, ``batch`` counts, the output
-        folder and how long the job keeps running (``note``).
+        ``StartPredictionResult``: ``job_id``, status, ``batch`` counts, where the
+        segmentations go (``output_dir``: a folder, or "beside each input image"),
+        the first planned output files (``output_files``) and how long the job keeps
+        running (``note``).
 
     Raises:
         FileNotFoundError: the model, the folder or the table is missing.
@@ -1053,6 +1160,7 @@ def start_prediction(
             "dataset": dataset_name,
             "model_dir": model,
             "output_dir": counts["output_dir"],
+            "output_files": [],
             "batch": counts,
             "job_id": None,
             "status": "nothing to do",
@@ -1072,13 +1180,15 @@ def start_prediction(
         started,
         what="prediction",
         report="job_id, the model, batch (found, skipped, to_predict, failed with reasons) "
-        "and output_dir (where the segmentations are written)",
+        "and output_dir (where the segmentations are written: each beside its input as "
+        "<stem>_desc-nnunet<id>_dseg, unless a folder was named)",
         resume="call start_prediction again with the same arguments: finished cases are skipped",
     )
     out: StartPredictionResult = {
         "dataset": dataset_name,
         "model_dir": model,
         "output_dir": counts["output_dir"],
+        "output_files": list(job["output_files"]),
         "batch": counts,
         "job_id": job_id,
         "status": str(started["status"]),

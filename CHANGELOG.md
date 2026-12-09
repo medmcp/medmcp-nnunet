@@ -7,8 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Outputs follow MedMCP's file convention (`_outputs.py` from medmcp-template). Only
+  names and places change; every tool writes what it wrote before.
+
+  | What | Before | Now |
+  |---|---|---|
+  | `predict` / `start_prediction` segmentation | `<output_dir>/<case>_<Dataset>_seg.nii.gz`; default next to the first image (`images`) or `<nnunet_dir>/predictions/<Dataset>/` (folder, table) | `<stem>_desc-nnunet<id>_dseg.nii.gz` beside each case's first channel file (`FLAIR_desc-nnunet004_dseg.nii.gz`), or in a named `output_dir` |
+  | its label legend | only in the tool result | `<...>_dseg.tsv` (`index`, `name`) beside it |
+  | its provenance | none | `<...>_dseg.json` sidecar (sources, model, folds, checkpoint, settings) |
+  | probabilities (`save_probabilities`) | `<case>_<Dataset>_seg.npz` + `.pkl` | `<stem>_desc-nnunet<id>_probseg.npz` + `.pkl`, with a sidecar |
+  | `export_model` zip | `<nnunet_dir>/exports/<Dataset>__<model>.zip` | `results/medmcp/nnunet/<Dataset>__<model>.zip` + `.json` sidecar |
+  | `export_training_package` tar | `<nnunet_dir>/exports/<Dataset>__training.tar` | `results/medmcp/nnunet/<Dataset>__training.tar` + `.json` sidecar |
+  | nnU-Net's folders and job records | `<workspace>/nnunet/` | `<workspace>/.medmcp-workspace/nnunet/` |
+
+  `<id>` is the dataset id; a configuration other than `3d_fullres`, plans other than
+  `nnUNetPlans` and a trainer other than `nnUNetTrainer` follow it
+  (`nnunet004lowres`, `nnunet219resencunetm250epochs`), so two models never write the
+  same file. In a named `output_dir`, cases whose files share a name
+  (`*/image.nii.gz`) are named by case id. `predict` returns `sidecars`,
+  `label_tables` and `probabilities`; `start_prediction` returns `output_files`, and
+  `job_status` the written `outputs`; `export_model` and `export_training_package`
+  return `sidecar_path`.
+- An existing `<workspace>/nnunet` is moved to `<workspace>/.medmcp-workspace/nnunet`
+  on first use (one rename), with the job records' paths updated, and its
+  `predictions/` to `results/medmcp/nnunet/predictions/`. Not while a job in it is
+  running (it is used where it is until the job has ended), and not when it is a
+  mount point or on another filesystem (that would copy it). `MEDMCP_NNUNET_DIR`, the
+  `nnUNet_*` environment and `nnunet_dir` keep precedence; `nnunet_dir=<workspace>/nnunet`
+  means the default.
+- A folder given to `predict` (`input_dir`) never yields MedMCP segmentations
+  (`_desc-<method>_dseg` / `_mask` / `_probseg`) as cases, so it can be predicted again
+  after its segmentations were written into it.
+
 ### Fixed
 
+- A prediction or preprocessing job started without a core (detached process) kept its record in `<nnunet_dir>/medmcp_jobs/`, because it inherited nnU-Net's folder variables and took them for a host's own nnU-Net setup; `job_status` looks in `<nnunet_dir>/jobs/` and did not find it. The job now resolves the same root as the tool that started it.
 - `predict` refuses a case whose channel files differ from the first channel in voxel spacing, origin or orientation (not only shape), naming the channel, the largest offset and the allowed limit, and lists the model's channel order (`channel_order`, `_0000: QSM`, ...). Before, a spacing mismatch failed inside nnU-Net with an empty error and a shifted or flipped channel was silently stacked voxel by voxel.
 
 ## [0.2.0] - 2026-12-01

@@ -15,6 +15,11 @@ id and its channel files in the model's order):
 
 A case that cannot be run (a missing file or channel) is reported in
 ``problems`` with the reason, and the other cases still run.
+
+Segmentations written beside their images (``X_desc-nnunet004_dseg.nii.gz``, any
+MedMCP ``_desc-<method>_dseg`` / ``_mask`` / ``_probseg``) are never cases, so a
+folder can be predicted again after its segmentations landed in it. A pattern that
+itself names ``_desc-`` still matches them.
 """
 
 import csv
@@ -22,6 +27,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from medmcp_nnunet.tools._naming import is_derived_segmentation
 from medmcp_nnunet.tools._paths import image_stem
 
 #: Image endings nnU-Net reads (SimpleITK / NiBabel readers).
@@ -126,8 +132,11 @@ def _glob(root: Path, pattern: str, exclude: Path | None) -> dict[str, Path]:
         raise ValueError(f"pattern {pattern!r} must be relative to input_dir, without '..'")
     rx = _glob_regex(pattern)
     found: dict[str, Path] = {}
+    keep_derived = "_desc-" in pattern
     for path in sorted(root.glob(pattern)):
         if not _is_image(path) or (exclude is not None and path.is_relative_to(exclude)):
+            continue
+        if not keep_derived and is_derived_segmentation(path):
             continue
         rel = path.relative_to(root).as_posix()
         m = rx.match(rel)
@@ -190,7 +199,9 @@ def from_folder(
     images = [
         p
         for p in sorted(root.iterdir())
-        if _is_image(p) and not (exclude is not None and p.is_relative_to(exclude))
+        if _is_image(p)
+        and not is_derived_segmentation(p)
+        and not (exclude is not None and p.is_relative_to(exclude))
     ]
     if not images:
         raise ValueError(

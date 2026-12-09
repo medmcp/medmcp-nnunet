@@ -109,8 +109,10 @@ cluster: here the GPU is shared with the local LLM and one fold takes hours to d
 2. `export_training_package(dataset)` writes one `.tar` with the training cases,
    the plans and cross-validation split made here, a README, `train.sh` and
    `train_slurm.sh`. Defaults: 5 folds, 1000 epochs, raw data only (the other
-   computer preprocesses with the shipped plans). Report the path, size and the
-   numbered commands from the result.
+   computer preprocesses with the shipped plans). It goes to
+   `results/medmcp/nnunet/<Dataset>__training.tar` (with a `.json` sidecar) unless
+   the user named a file (`output_path`). Report the path, size and the numbered
+   commands from the result.
 3. Say plainly: **the package contains the training images and labels**; only copy
    it to a computer approved for this data.
 4. Back: the README's last command writes `<Dataset>_model.zip`. When the user puts

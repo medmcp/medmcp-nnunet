@@ -160,8 +160,14 @@ def _intensity(path: str) -> dict[str, float]:
     return {"min": float(finite.min()), "p01": float(np.percentile(sample, 1))}
 
 
-def _predict_case(pred, pre, files: list[str], final: str, save_probabilities: bool) -> JsonDict:
-    """Preprocess, predict and export one case; return what the caller reports."""
+def _predict_case(
+    pred, pre, files: list[str], final: str, save_probabilities: bool, prob_final: str | None = None
+) -> JsonDict:
+    """Preprocess, predict and export one case; return what the caller reports.
+
+    ``final`` is the segmentation's path without its ending; the probabilities
+    (``.npz`` + ``.pkl``) go to ``prob_final`` (default: ``final``).
+    """
     import numpy as np
     import torch
 
@@ -188,9 +194,10 @@ def _predict_case(pred, pre, files: list[str], final: str, save_probabilities: b
     partial = str(final_p.with_name(".partial_" + final_p.name))
     info = export_case(pred, logits, props, partial, save_probabilities=save_probabilities)
     del logits
-    for ext in (ending, ".npz", ".pkl"):
+    prob = prob_final or final
+    for ext, target in ((ending, final), (".npz", prob), (".pkl", prob)):
         if Path(partial + ext).is_file():
-            os.replace(partial + ext, final + ext)
+            os.replace(partial + ext, target + ext)
     return {
         "output": final + ending,
         "plan": pred.last_plan,
@@ -220,10 +227,13 @@ def _predict(req: JsonDict) -> JsonDict:
     keep_going = bool(req.get("continue_on_error"))
 
     written, plans, exports, intensity, failed = [], [], [], [], []
+    probs = req.get("prob_outputs") or [None] * len(req["outputs"])
     try:
-        for i, (files, final) in enumerate(zip(req["cases"], req["outputs"], strict=True)):
+        for i, (files, final, prob) in enumerate(
+            zip(req["cases"], req["outputs"], probs, strict=True)
+        ):
             try:
-                one = _predict_case(pred, pre, files, final, bool(req["save_probabilities"]))
+                one = _predict_case(pred, pre, files, final, bool(req["save_probabilities"]), prob)
             except Exception as exc:
                 if not keep_going:
                     raise
@@ -261,12 +271,16 @@ def run_batch(request: JsonDict, update_state) -> JsonDict:
     """Predict a batch in a background job, one case at a time, recording progress.
 
     ``request``: model_dir, folds, checkpoint, device, use_mirroring,
-    tile_step_size, save_probabilities, skip_existing, file_ending and ``cases``
-    (``[{"case_id", "files", "output"}]``, ``output`` without its ending).
+    tile_step_size, save_probabilities, skip_existing, file_ending, ``cases``
+    (``[{"case_id", "files", "output", "prob_output"}]``, paths without their
+    ending) and ``provenance`` (``tool``, ``parameters``, ``labels``: what goes in
+    each segmentation's sidecar and label table, written as soon as it is).
     ``update_state`` merges keys into the job's state.json. A case whose output
     appeared since the job was asked for is skipped (skip_existing); a case that
     fails is recorded with its reason and the batch goes on.
     """
+    from medmcp_nnunet.tools._naming import record_prediction
+
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
 
@@ -293,6 +307,11 @@ def run_batch(request: JsonDict, update_state) -> JsonDict:
     update_state({"phase": "predicting", "device": device, "load_sec": load_sec})
     started = time.monotonic()
     predicted = 0
+    provenance = request.get("provenance") or {}
+    labels = {int(k): str(v) for k, v in dict(provenance.get("labels") or {}).items()}
+    parameters = {**dict(provenance.get("parameters") or {}), "device": device}
+    save_prob = bool(request["save_probabilities"])
+    outputs: list[str] = []
     for case in cases:
         final = case["output"]
         progress["current"] = case["case_id"]
@@ -302,7 +321,15 @@ def run_batch(request: JsonDict, update_state) -> JsonDict:
         else:
             t_case = time.monotonic()
             try:
-                _predict_case(pred, pre, case["files"], final, bool(request["save_probabilities"]))
+                _predict_case(pred, pre, case["files"], final, save_prob, case.get("prob_output"))
+                record_prediction(
+                    final + ending,
+                    sources=case["files"],
+                    tool=str(provenance.get("tool") or "start_prediction"),
+                    parameters=parameters,
+                    labels=labels,
+                    probabilities=case.get("prob_output") if save_prob else None,
+                )
             except Exception as exc:
                 progress["failed"] += 1
                 failed.append({"case": case["case_id"], "reason": _error_text(exc)})
@@ -311,6 +338,7 @@ def run_batch(request: JsonDict, update_state) -> JsonDict:
                     torch.cuda.empty_cache()
             else:
                 progress["written"] += 1
+                outputs.append(final + ending)
                 print(
                     f"[medmcp-nnunet] {case['case_id']} -> {final + ending} "
                     f"({time.monotonic() - t_case:.1f}s)",
@@ -326,6 +354,7 @@ def run_batch(request: JsonDict, update_state) -> JsonDict:
     update_state({"progress": progress, "failed_cases": failed})
     return {
         "progress": progress,
+        "outputs": outputs,
         "failed_cases": failed,
         "device": device,
         "trainer_fallback": getattr(pred, "medmcp_trainer_fallback", None),

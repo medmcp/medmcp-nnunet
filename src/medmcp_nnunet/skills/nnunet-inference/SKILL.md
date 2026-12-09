@@ -110,10 +110,17 @@ compatibility: Requires the medmcp-nnunet MCP server (console script medmcp-nnun
    `checkpoint_final.pth`, ensembled. For a model that is still training (or was
    stopped), pass `checkpoint="checkpoint_best.pth"` and say the result comes from
    an unfinished model; a downloaded model that ships only `checkpoint_best.pth`
-   needs the same argument. **Always pass `output_dir`**: the folder the user
-   named, word for word; if they named none, a new folder outside the dataset
-   (e.g. `<workspace>/nnunet/predictions/<Dataset>`). Without it the segmentation
-   lands next to the input, inside the user's dataset.
+   needs the same argument. **Where the segmentations go** (MedMCP's file
+   convention): by default each one is written beside its input image as
+   `<stem>_desc-nnunet<id>_dseg.nii.gz` (`FLAIR_desc-nnunet004_dseg.nii.gz`; a
+   non-default configuration, plans or trainer follows the id, e.g.
+   `nnunet004lowres`), with `<...>_dseg.tsv` naming the labels and a `.json`
+   sidecar saying which model, folds and input files made it. Pass `output_dir`
+   only when the user names a folder, word for word; the files keep these names
+   there. Do not invent an output folder. Re-running the same model on a folder
+   skips cases whose segmentation is there and never takes a segmentation for a
+   new case. Report the paths from `outputs` (and `sidecars`, `label_tables`);
+   do not guess them.
 4. **Say what the model found.** "Segmentation written" is not an answer. Call
    `label_statistics` (medmcp-tptbox) on each output and report, per label value
    present, the model's label name (from `labels`), volume in mL and number of
