@@ -379,3 +379,30 @@ def test_old_default_passed_as_nnunet_dir_means_the_default(workspace: Path) -> 
     assert (d.raw / "Dataset004_Hippocampus").is_dir()
     other = workspace / "mine"
     assert resolve_dirs(other).root == other.resolve()
+
+
+def test_detached_job_keeps_its_record_where_job_status_looks(
+    dirs: NnunetDirs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job process resolves the same root (no nnUNet_* from the launcher)."""
+    from medmcp_nnunet.tools import background
+
+    monkeypatch.delenv(background.JOBS_ENV, raising=False)
+    seen: dict[str, Any] = {}
+
+    class _Proc:
+        pid = 0
+        returncode = 0
+
+        def poll(self) -> int:
+            return 0
+
+    def popen(cmd: list[str], **kw: Any) -> _Proc:
+        seen.update(kw["env"])
+        return _Proc()
+
+    monkeypatch.setattr(background.subprocess, "Popen", popen)
+    background.start(dirs, "p1", "start_prediction", {}, gpu=False)
+    assert not {"nnUNet_raw", "nnUNet_preprocessed", "nnUNet_results"} & set(seen)
+    monkeypatch.setattr(os, "environ", {**os.environ, **seen})
+    assert resolve_dirs().jobs == dirs.jobs

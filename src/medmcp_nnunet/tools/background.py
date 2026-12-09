@@ -130,7 +130,11 @@ def start(
             stdin=subprocess.DEVNULL,
             stdout=fh,
             stderr=subprocess.STDOUT,
-            env=child_env(dirs.env()),
+            # Not dirs.env(): the job resolves nnU-Net's folders itself, as this call
+            # did, and sets nnU-Net's variables for its work (job.run_work). Given here,
+            # they would make it take them for a host's own nnU-Net setup and keep its
+            # record in <root>/medmcp_jobs, where job_status does not look.
+            env=child_env(),
             start_new_session=True,
             close_fds=True,
         )
