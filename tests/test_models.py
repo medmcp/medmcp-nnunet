@@ -76,7 +76,14 @@ def test_export_calls_nnunet_exporter(dirs: NnunetDirs) -> None:
     assert seen["folds"] == ["0"]
     assert seen["configurations"] == ["3d_fullres"]
     assert seen["checkpoints"] == ["checkpoint_final.pth"]
-    assert Path(r["zip_path"]).parent == dirs.exports
+    workspace = dirs.root.parents[1]
+    model = "Dataset004_Hippocampus__nnUNetTrainer__nnUNetPlans__3d_fullres"
+    zip_path = workspace / "results" / "medmcp" / "nnunet" / f"{model}.zip"
+    assert r["zip_path"] == str(zip_path)
+    sidecar = json.loads(Path(r["sidecar_path"]).read_text())
+    assert r["sidecar_path"] == str(zip_path.with_suffix(".json"))
+    assert sidecar["Parameters"]["folds"] == ["0"]
+    assert sidecar["GeneratedBy"][0]["Tool"] == "export_model"
 
 
 def test_export_refuses_unfinished_fold(dirs: NnunetDirs) -> None:

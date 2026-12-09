@@ -286,7 +286,8 @@ def create_dataset(
             (saves space; the originals must then stay in place).
         description: Free text stored in dataset.json.
         overwrite: Replace an existing dataset folder with the same name.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``CreateDatasetResult``: ``created``, the dataset folder, case count, median
@@ -792,7 +793,8 @@ def plan_and_preprocess(
         gpu_memory_target_gb: Override the planner's VRAM target. Changes patch and
             batch size; only for experts, after a default baseline.
         clean: Recompute the dataset fingerprint (needed after changing the data).
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``PlanJobResult``: job_id, status, the configurations and worker processes

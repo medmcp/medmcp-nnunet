@@ -62,9 +62,9 @@ def test_nnunet_env_trio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_workspace_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """MEDMCP_WORKSPACE gives <workspace>/nnunet."""
+    """MEDMCP_WORKSPACE gives <workspace>/.medmcp-workspace/nnunet."""
     monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path))
-    assert resolve_dirs().root == tmp_path.resolve() / "nnunet"
+    assert resolve_dirs().root == tmp_path.resolve() / ".medmcp-workspace" / "nnunet"
 
 
 def test_mount_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -86,7 +86,7 @@ def test_mount_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert detect_workspace_mount(info) == ws
     monkeypatch.setattr(_paths, "detect_workspace_mount", lambda: ws)
     d = resolve_dirs()
-    assert d.root == ws / "nnunet"
+    assert d.root == ws / ".medmcp-workspace" / "nnunet"
     assert "workspace mount" in d.source
 
 

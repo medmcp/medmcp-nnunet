@@ -11,16 +11,15 @@ from medmcp_nnunet.tools._paths import NnunetDirs, resolve_dirs
 
 @pytest.fixture
 def dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> NnunetDirs:
-    """Resolved, created nnU-Net folders under tmp_path (no ambient env leaks in)."""
-    for var in (
-        "nnUNet_raw",
-        "nnUNet_preprocessed",
-        "nnUNet_results",
-        "MEDMCP_NNUNET_DIR",
-        "MEDMCP_WORKSPACE",
-    ):
+    """Resolved, created nnU-Net folders in a workspace at tmp_path (no ambient env leaks in).
+
+    The workspace default: ``<tmp_path>/.medmcp-workspace/nnunet``; outputs derived
+    from images in tmp_path go beside them.
+    """
+    for var in ("nnUNet_raw", "nnUNet_preprocessed", "nnUNet_results", "MEDMCP_NNUNET_DIR"):
         monkeypatch.delenv(var, raising=False)
-    d = resolve_dirs(tmp_path / "nnunet")
+    monkeypatch.setenv("MEDMCP_WORKSPACE", str(tmp_path))
+    d = resolve_dirs()
     d.ensure()
     return d
 

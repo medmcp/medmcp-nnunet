@@ -31,7 +31,8 @@ mcp = FastMCP("medmcp-nnunet")
 mcp._mcp_server.version = __version__  # pyright: ignore[reportPrivateUsage]
 
 # Effects: writes_new tools write into <nnunet_dir> (nnU-Net's raw / preprocessed /
-# results / jobs / exports) or to the output path the caller names. The two destructive
+# results / jobs, workspace state), beside the input images (segmentations), into
+# results/medmcp/nnunet (exports) or to the output path the caller names. The two destructive
 # ones replace a whole folder there with overwrite=True, which may hold data the user
 # put there: create_dataset deletes raw/DatasetXXX_Name, install_model a model folder
 # under results/.

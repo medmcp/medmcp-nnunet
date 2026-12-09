@@ -215,6 +215,8 @@ def _predict_summary(state: JsonDict, status: str) -> JsonDict:
         "case_sec_mean": mean,
         "eta": eta,
         "device": state.get("device"),
+        # Segmentations the job wrote (each with a .json sidecar and a _dseg.tsv).
+        "outputs": list(dict(state.get("result") or {}).get("outputs") or [])[:50],
     }
 
 
@@ -273,7 +275,8 @@ def job_status(job_id: str | None = None, nnunet_dir: Path | None = None) -> dic
     Args:
         job_id: Job to report on (from start_prediction, plan_and_preprocess or
             start_training). Omit to list every job.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         One job's status and progress, or ``jobs``: a list of short summaries.
@@ -363,7 +366,8 @@ def stop_job(job_id: str, nnunet_dir: Path | None = None) -> dict[str, Any]:
 
     Args:
         job_id: Job id from start_prediction / plan_and_preprocess / start_training.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``job_id``, ``kind`` and the status after the stop attempt.

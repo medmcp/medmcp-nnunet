@@ -418,7 +418,7 @@ def start_training(
             (they are overwritten). Without it, an existing fold is refused.
         allow_concurrent: Allow starting while another training job is running.
         nnunet_dir: Root holding nnU-Net's raw/preprocessed/results folders.
-            Default: ``<workspace>/nnunet``.
+            Default: ``<workspace>/.medmcp-workspace/nnunet``.
 
     Returns:
         ``StartTrainingResult`` with the job id and initial status.
@@ -602,7 +602,8 @@ def resume_training(
         num_epochs: Override the total epoch count, e.g. to extend a finished run
             (the learning-rate schedule is recomputed for the new total).
         allow_concurrent: Allow resuming while another training job is running.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``StartTrainingResult`` for the relaunched job.
@@ -755,7 +756,8 @@ def training_status(job_id: str | None = None, nnunet_dir: Path | None = None) -
 
     Args:
         job_id: Job to report on. Omit to list every job with a one-line summary.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         For one job: status (starting / running / validating / done / failed /
@@ -819,7 +821,8 @@ def stop_training(job_id: str, nnunet_dir: Path | None = None) -> StopTrainingRe
 
     Args:
         job_id: Job id from start_training / training_status.
-        nnunet_dir: Root holding nnU-Net's folders (default ``<workspace>/nnunet``).
+        nnunet_dir: Root holding nnU-Net's folders (default
+            ``<workspace>/.medmcp-workspace/nnunet``).
 
     Returns:
         ``StopTrainingResult`` with the status after the stop attempt.

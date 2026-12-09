@@ -23,19 +23,19 @@ Every tool takes an optional `nnunet_dir`; see [Where nnU-Net's data lives](#whe
 | Tool name | Description | Inputs | Outputs |
 |---|---|---|---|
 | `list_models` | Trained models and datasets in the workspace | `dataset?` | Per model: dataset, trainer, plans, configuration, input channels, labels, folds with checkpoints and validation Dice; per dataset: preprocessed configurations |
-| `predict` | Segment up to 20 cases within the call (fold ensemble); more are refused with a pointer to `start_prediction` | `images: list[list[path]]` (channels per case, in the model's order), or `input_dir` + `pattern?` (glob per channel), or `cases_table` + `path_column` / `case_column` + `path_template` + `filter?`; `skip_existing` (default true); `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<case>_<Dataset>_seg<ending>` per case, `batch` (found, skipped, to_predict, written, failed with reasons), label legend, channel order from dataset.json (`channel_order`, `_0000: name`) and which file went to which channel (`channel_assignment`), device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
+| `predict` | Segment up to 20 cases within the call (fold ensemble); more are refused with a pointer to `start_prediction` | `images: list[list[path]]` (channels per case, in the model's order), or `input_dir` + `pattern?` (glob per channel), or `cases_table` + `path_column` / `case_column` + `path_template` + `filter?`; `skip_existing` (default true); `model_dir?` or `dataset` + `configuration` / `trainer` / `plans`, `folds?`, `checkpoint`, `output_dir?`, `device`, `use_mirroring`, `tile_step_size`, `save_probabilities` | `<stem>_desc-nnunet<id>_dseg<ending>` per case beside its first channel file (or in `output_dir`), with `_dseg.tsv` label table and `.json` sidecar (`outputs`, `label_tables`, `sidecars`; `_probseg.npz` with `save_probabilities`), `batch` (found, skipped, to_predict, written, failed with reasons), label legend, channel order from dataset.json (`channel_order`, `_0000: name`) and which file went to which channel (`channel_assignment`), device, timing (`load_sec`, `predict_sec`, `model_reused`), per case where logits and export ran (`accumulation`, `export_device`) |
 | `start_prediction` | The same as `predict` for any number of cases, **as a background job**; returns at once | As `predict`, plus `allow_concurrent` | `job_id`, `batch` counts, output folder, `note` |
 | `job_status` | Progress of any background job (prediction, preprocessing, training), or all jobs | `job_id?` | Prediction: done / to_predict, written, skipped, failed with reasons, ETA, output folder; preprocessing: progress and, when done, the plans; training: as `training_status` |
 | `stop_job` | Stop any background job | `job_id` | Status |
 | `install_model` | Load an existing nnU-Net v2 model from elsewhere: export zip, zipped/tarred or plain results folder, single model folder, or a download folder with one model zip next to plans/notes/trainer `.py` (reported as code, never run). Inspects first; installs only with `i_trust_this_source=true` after the user confirmed the source | `model_path`, `i_trust_this_source`, `overwrite`, `dataset_name?` | Installed models (as `list_models`): input channels in order, spacing, labels, licence, notes |
-| `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path and size |
+| `export_model` | Export finished folds as nnU-Net's standard model zip | `model_dir?` or `dataset` + ids, `folds?`, `output_path?`, `include_best_checkpoint` | Zip path (default `results/medmcp/nnunet/<Dataset>__<trainer>__<plans>__<cfg>.zip`), its `.json` sidecar, size |
 | `create_dataset` | Validate image/label files and assemble `DatasetXXX_Name` (imagesTr / labelsTr / dataset.json) | `dataset_id`, `dataset_name`, `images: list[list[path]]`, `labels`, `channel_names`, `label_names`, `case_ids?`, `copy_mode`, `overwrite` | Dataset folder, case count, median shape/spacing, voxels per label, errors / warnings |
 | `plan_and_preprocess` | nnU-Net fingerprinting, planning and preprocessing (`nnUNetv2_plan_and_preprocess`) **as a background job** | `dataset`, `configurations` (default `3d_fullres` for 3D, `2d` for 2D images), `planner` (default or ResEnc M/L/XL), `verify_dataset_integrity`, `num_processes?` (default: CPUs, capped by memory), `gpu_memory_target_gb?`, `clean` | `job_id`, configurations, processes; `job_status` gives the plans (patch/batch size, spacing, network) when done |
 | `start_training` | Start training one fold **in the background**; returns at once | `dataset`, `configuration`, `fold`, `trainer`, `plans`, `device`, `checkpoint_every` (5), `num_workers?`, `num_epochs?`, `smauglab_config?`, `pretrained_weights?`, `overwrite`, `allow_concurrent` | `job_id`, status, output folder, log |
 | `training_status` | Progress of one job, or all jobs | `job_id?` | Status, epoch / num_epochs, losses, pseudo-Dice per class, best EMA pseudo-Dice, mean epoch time, ETA, checkpoints, final validation Dice, `progress.png`, augmentation workers and `batch_transport` |
 | `stop_training` | Stop a job (checkpoints kept) | `job_id` | Status, checkpoints |
 | `resume_training` | Continue an interrupted or stopped job from its latest checkpoint | `job_id`, `device?`, `num_workers?`, `checkpoint_every?`, `num_epochs?` | As `start_training` |
-| `export_training_package` | Pack a planned dataset (raw data, plans, CV split, README, `train.sh`, SLURM script) to train on another computer | `dataset`, `configuration?`, `folds?`, `trainer?`, `include_preprocessed`, `output_path?` | `.tar` path, size, commands |
+| `export_training_package` | Pack a planned dataset (raw data, plans, CV split, README, `train.sh`, SLURM script) to train on another computer | `dataset`, `configuration?`, `folds?`, `trainer?`, `include_preprocessed`, `output_path?` | `.tar` path (default `results/medmcp/nnunet/<Dataset>__training.tar`), its `.json` sidecar, size, commands |
 
 ### Background training, and its limit
 
@@ -165,12 +165,31 @@ labels, so it may only go to a computer approved for that data.
 ### Where nnU-Net's data lives
 
 nnU-Net's `nnUNet_raw`, `nnUNet_preprocessed` and `nnUNet_results` must survive the
-container, so they live in the workspace, by default under
-`<workspace>/nnunet/{raw,preprocessed,results}` (plus `jobs/` and `exports/`). The
+container, so they live in the workspace. They are workspace state (training data,
+trained weights, job records), so by MedMCP's file convention they are under
+`<workspace>/.medmcp-workspace/nnunet/{raw,preprocessed,results}` (plus `jobs/`). The
 workspace is found from the container's bind mount (the core passes no environment
 into a stack container). Override per call with `nnunet_dir`, or set
 `MEDMCP_NNUNET_DIR`; on a host-native install an existing `nnUNet_raw` /
 `nnUNet_preprocessed` / `nnUNet_results` environment is used as is.
+
+A `<workspace>/nnunet` from an earlier version is moved there on first use, in one
+rename, and the job records' paths are updated; its `predictions/` folder goes to
+`results/medmcp/nnunet/predictions/`. The move waits while a job in it runs (the old
+folder is used meanwhile, and list_models' `nnunet_dir.note` says why), and does not happen when
+`<workspace>/nnunet` is a mount point or on another filesystem (moving would copy it).
+A call with `nnunet_dir=<workspace>/nnunet` means the default.
+
+### Where results go
+
+MedMCP's file convention: a segmentation goes beside its input image as
+`<stem>_desc-nnunet<id>_dseg.nii.gz` (`id` = the dataset id; the configuration, plans
+or trainer follow when they are not nnU-Net's defaults: `nnunet004lowres`,
+`nnunet219resencunetm`), with `<...>_dseg.tsv` (`index`, `name`) naming its labels and
+a `.json` sidecar (sources, model, folds, checkpoint, settings). Probabilities are
+`<...>_probseg.npz` (+ nnU-Net's `.pkl`). Model zips and training packages go to
+`<workspace>/results/medmcp/nnunet/`, each with a sidecar. An `output_dir` or
+`output_path` the user names is used as given.
 
 ### Models from elsewhere
 

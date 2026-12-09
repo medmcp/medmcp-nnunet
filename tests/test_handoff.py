@@ -64,7 +64,9 @@ def test_package_holds_raw_data_plans_split_and_scripts(dirs: NnunetDirs) -> Non
     assert not any("nnUNetPlans_3d_fullres" in n for n in names)
     assert r["num_cases"] == 3
     assert r["folds"] == ["0", "1", "2", "3", "4"]
-    assert Path(r["package_path"]).parent == dirs.exports
+    results = dirs.root.parents[1] / "results" / "medmcp" / "nnunet"
+    assert r["package_path"] == str(results / f"{NAME}__training.tar")
+    assert r["sidecar_path"] == str(results / f"{NAME}__training.json")
     assert any(c.startswith("nnUNetv2_preprocess -d 42 ") for c in r["commands"])
     assert "approved for this data" in r["_render"]
 
