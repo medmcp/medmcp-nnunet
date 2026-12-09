@@ -43,8 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Output names: a source whose name ends in `_` or `-` (dcm2niix's `3000534_.nii.gz`) no longer gives a doubled separator (`3000534__desc-…`); `_outputs.py` from medmcp-template.
 - A prediction or preprocessing job started without a core (detached process) kept its record in `<nnunet_dir>/medmcp_jobs/`, because it inherited nnU-Net's folder variables and took them for a host's own nnU-Net setup; `job_status` looks in `<nnunet_dir>/jobs/` and did not find it. The job now resolves the same root as the tool that started it.
 - `predict` refuses a case whose channel files differ from the first channel in voxel spacing, origin or orientation (not only shape), naming the channel, the largest offset and the allowed limit, and lists the model's channel order (`channel_order`, `_0000: QSM`, ...). Before, a spacing mismatch failed inside nnU-Net with an empty error and a shifted or flipped channel was silently stacked voxel by voxel.
+
 
 ## [0.2.0] - 2026-12-01
 
