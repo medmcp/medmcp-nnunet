@@ -36,7 +36,7 @@ dependencies = [
     # prints to stdout, which is the JSON-RPC channel. Capped at the minor version
     # because the runners call nnunetv2 internals (run_training's helpers, the
     # predictor, the trainer's save_every) that upstream does not treat as API.
-    "nnunetv2>=2.8.1,<2.9",
+    "nnunetv2>=2.8.1,<2.10",
     # Imported by the server itself (create_dataset reads image headers and label
     # values to validate a dataset before nnU-Net ever sees it). Both arrive with
     # nnunetv2 anyway; declared because this package imports them directly.
